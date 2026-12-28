@@ -1,7 +1,12 @@
 # `OpenCamera` 
 
+<img width="48" src="_docs/ic_launcher.png" />
+
+<hr/>
+
 based on Mark Harman's `net.sourceforge.opencamera`  
 snapshot used as baseline: https://sourceforge.net/p/opencamera/code/ci/f8e19e4ec2e4069c3802c44fbaf2960872101e98/  
+(sadly no carrying of the entire tree via fork due to incompatibility with SourceForge)
 
 change - allowing `OpenCamera` to work when screen is OFF, as well as in background.
 
@@ -51,7 +56,6 @@ Note:
 `POST_NOTIFICATIONS` is declared but not requested automatically.  
 On Android 13+, if the user hasn't granted it, background recording still works,  
 but the ongoing notification (and its Stop button) won't appear in the notification drawer.
-
 
 <hr/>
 
