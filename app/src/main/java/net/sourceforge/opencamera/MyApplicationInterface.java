@@ -1119,6 +1119,11 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     }
 
     @Override
+    public boolean getVideoBackgroundRecordingPref() {
+        return sharedPreferences.getBoolean(PreferenceKeys.VideoBackgroundRecordingPreferenceKey, true);
+    }
+
+    @Override
     public String getPreviewSizePref() {
         return sharedPreferences.getString(PreferenceKeys.PreviewSizePreferenceKey, "preference_preview_size_wysiwyg");
     }

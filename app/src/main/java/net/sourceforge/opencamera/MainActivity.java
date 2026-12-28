@@ -131,6 +131,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     private MultiCamHandler multiCamHandler;
 
     private Preview preview;
+    private VideoRecordingService.StopRecordingCallback stop_recording_callback;
     private OrientationEventListener orientationEventListener;
     private View.OnLayoutChangeListener layoutChangeListener;
     private int large_heap_memory;
@@ -374,6 +375,13 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
 
         // set up the camera and its preview
         preview = new Preview(applicationInterface, (this.findViewById(R.id.preview)));
+        stop_recording_callback = new VideoRecordingService.StopRecordingCallback() {
+            @Override
+            public void onStopRecordingRequested() {
+                stopRecordingFromBackground();
+            }
+        };
+        VideoRecordingService.setStopRecordingCallback(stop_recording_callback);
         if( MyDebug.LOG )
             Log.d(TAG, "onCreate: time after creating preview: " + (System.currentTimeMillis() - debug_time));
 
@@ -1031,6 +1039,15 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         if( MyDebug.LOG )
             Log.d(TAG, "activity_count: " + activity_count);
 
+        // if still recording in the background (e.g., activity is being destroyed), stop recording
+        // gracefully so the video file is finalised and the foreground service is stopped
+        if( preview != null && preview.isVideoRecording() ) {
+            preview.stopVideo(false);
+        }
+        VideoRecordingService.stopRecording(this);
+        VideoRecordingService.clearStopRecordingCallback(stop_recording_callback);
+        stop_recording_callback = null;
+
         // should do asap before waiting for images to be saved - as risk the application will be killed whilst waiting for that to happen,
         // and we want to avoid notifications hanging around
         cancelImageSavingNotification();
@@ -1491,6 +1508,20 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         }
     }
 
+    /** Called when the user presses Stop on the background video recording notification.
+     *  Always called on the UI thread.
+     */
+    private void stopRecordingFromBackground() {
+        if( MyDebug.LOG )
+            Log.d(TAG, "stopRecordingFromBackground");
+        if( preview != null && preview.isVideoRecording() ) {
+            preview.stopVideo(false);
+        }
+        else {
+            VideoRecordingService.stopRecording(this);
+        }
+    }
+
     @Override
     protected void onPause() {
         long debug_time = 0;
@@ -1525,8 +1556,18 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         soundPoolManager.releaseSound();
         applicationInterface.clearLastImages(); // this should happen when pausing the preview, but call explicitly just to be safe
         applicationInterface.getDrawPreview().clearGhostImage();
-        preview.onPause();
-        applicationInterface.getDrawPreview().setCoverPreview(true); // must be after we've closed the preview (otherwise risk that further frames from preview will unset the cover_preview flag in DrawPreview)
+        final boolean keep_recording_in_background = !isFinishing() && preview.isRecordingInBackgroundSupported();
+        if( keep_recording_in_background ) {
+            // Don't pause the preview/camera, so that video recording (and the Camera2 capture session)
+            // continues when the screen turns off or the app goes into the background.
+            if( MyDebug.LOG )
+                Log.d(TAG, "keep recording in background, don't pause preview");
+            preview.onPauseForBackgroundRecording();
+        }
+        else {
+            preview.onPause();
+            applicationInterface.getDrawPreview().setCoverPreview(true); // must be after we've closed the preview (otherwise risk that further frames from preview will unset the cover_preview flag in DrawPreview)
+        }
 
         if( applicationInterface.getImageSaver().getNImagesToSave() > 0) {
             createImageSavingNotification();

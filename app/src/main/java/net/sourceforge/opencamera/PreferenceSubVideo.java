@@ -165,6 +165,14 @@ public class PreferenceSubVideo extends PreferenceSubScreen {
             pg.removePreference(pref);
         }
 
+        if( !bundle.getBoolean("using_android_l", true) ) {
+            // background video recording requires Camera2 API (TextureView preview)
+            Preference pref = findPreference(PreferenceKeys.VideoBackgroundRecordingPreferenceKey);
+            if( pref != null ) {
+                pref.setEnabled(false);
+            }
+        }
+
         if( Build.VERSION.SDK_INT < Build.VERSION_CODES.N ) {
             MyPreferenceFragment.filterArrayEntry((ListPreference)findPreference("preference_video_output_format"), "preference_video_output_format_mpeg4_hevc");
         }

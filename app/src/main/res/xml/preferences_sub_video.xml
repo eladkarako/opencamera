@@ -114,6 +114,13 @@
         android:defaultValue="false"
         />
 
+    <SwitchPreference
+        android:key="preference_video_background_recording"
+        android:title="@string/preference_video_background_recording"
+        android:summary="@string/preference_video_background_recording_summary"
+        android:defaultValue="true"
+        />
+
     <ListPreference
         android:key="preference_video_subtitle"
         android:title="@string/preference_video_subtitle"

@@ -359,6 +359,8 @@ public class PreferenceKeys {
 
     public static final String LockVideoPreferenceKey = "preference_lock_video";
 
+    public static final String VideoBackgroundRecordingPreferenceKey = "preference_video_background_recording";
+
     public static final String RecordAudioPreferenceKey = "preference_record_audio";
 
     public static final String RecordAudioChannelsPreferenceKey = "preference_record_audio_channels";

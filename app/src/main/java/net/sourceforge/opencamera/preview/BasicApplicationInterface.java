@@ -193,6 +193,11 @@ public abstract class BasicApplicationInterface implements ApplicationInterface 
     }
 
     @Override
+    public boolean getVideoBackgroundRecordingPref() {
+        return false;
+    }
+
+    @Override
     public String getPreviewSizePref() {
         return "preference_preview_size_wysiwyg";
     }

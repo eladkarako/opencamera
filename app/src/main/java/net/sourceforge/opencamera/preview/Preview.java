@@ -9,6 +9,7 @@ import net.sourceforge.opencamera.MyDebug;
 import net.sourceforge.opencamera.R;
 import net.sourceforge.opencamera.TakePhoto;
 import net.sourceforge.opencamera.ToastBoxer;
+import net.sourceforge.opencamera.VideoRecordingService;
 import net.sourceforge.opencamera.cameracontroller.CameraController;
 import net.sourceforge.opencamera.cameracontroller.CameraController1;
 import net.sourceforge.opencamera.cameracontroller.CameraController2;
@@ -204,6 +205,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private long video_time_last_maxfilesize_restart; // when the video last restarted due to maxfilesize (or otherwise 0) - note this is time in ms relative to the recorded video, and not system time
     private boolean video_recorder_is_paused; // whether video_recorder is running but has paused
     private boolean video_restart_on_max_filesize;
+    private boolean keep_recording_in_background; // whether activity has paused while video recording continues in the background
+    private boolean closing_camera; // true while closeCamera() is executing (to avoid recursive close)
     private static final long min_safe_restart_video_time = 1000; // if the remaining max time after restart is less than this, don't restart
     /** Stores the file (or similar) to record a video.
      *  Important to call close() when the video recording is finished, to free up any resources
@@ -1041,6 +1044,12 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private void mySurfaceDestroyed() {
         if( MyDebug.LOG )
             Log.d(TAG, "mySurfaceDestroyed");
+        if( keep_recording_in_background && isVideoRecording() ) {
+            // don't close the camera, otherwise video recording (which is continuing in the background) would be stopped
+            if( MyDebug.LOG )
+                Log.d(TAG, "don't close camera as recording in background");
+            return;
+        }
         this.has_surface = false;
         this.closeCamera(false, null);
     }
@@ -1252,11 +1261,32 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     applicationInterface.onVideoRecordStopError(profile);
                 }
             }
-            videoRecordingStopped();
+            videoRecordingStopped(from_restart);
         }
     }
 
-    private void videoRecordingStopped() {
+    private void stopBackgroundRecordingService() {
+        this.keep_recording_in_background = false;
+        VideoRecordingService.stopRecording(getContext());
+    }
+
+    /** Called when starting video fails, to stop any background recording service and close the
+     *  camera if the app is currently paused (rather than reconnecting the preview in the background).
+     */
+    private void reconnectAfterVideoStartFailure() {
+        final boolean was_recording_in_background = this.keep_recording_in_background;
+        stopBackgroundRecordingService();
+        if( was_recording_in_background ) {
+            if( camera_controller != null && !closing_camera ) {
+                closeCamera(false, null);
+            }
+        }
+        else {
+            this.reconnectCamera(true);
+        }
+    }
+
+    private void videoRecordingStopped(boolean from_restart) {
         if( MyDebug.LOG )
             Log.d(TAG, "reset video_recorder");
         video_recorder.reset();
@@ -1265,8 +1295,27 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         video_recorder.release();
         video_recorder = null;
         video_recorder_is_paused = false;
+        final boolean was_recording_in_background = this.keep_recording_in_background;
+        if( !from_restart ) {
+            stopBackgroundRecordingService();
+        }
         applicationInterface.cameraInOperation(false, true);
-        reconnectCamera(false); // n.b., if something went wrong with video, then we reopen the camera - which may fail (or simply not reopen, e.g., if app is now paused)
+        if( from_restart ) {
+            // keep the camera and foreground service alive while restarting video recording
+            reconnectCamera(false);
+        }
+        else if( was_recording_in_background ) {
+            // app is still in the background, so don't reconnect the preview - close the camera
+            // until the app is resumed
+            if( MyDebug.LOG )
+                Log.d(TAG, "video stopped while in background, closing camera");
+            if( camera_controller != null && !closing_camera ) {
+                closeCamera(false, null);
+            }
+        }
+        else {
+            reconnectCamera(false); // n.b., if something went wrong with video, then we reopen the camera - which may fail (or simply not reopen, e.g., if app is now paused)
+        }
         videoFileInfo.close();
         applicationInterface.stoppedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
         if( nextVideoFileInfo != null ) {
@@ -1452,6 +1501,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             Log.d(TAG, "async: " + async);
             debug_time = System.currentTimeMillis();
         }
+        closing_camera = true;
         removePendingContinuousFocusReset();
         ring_buffer.flush(); // so we flush e.g. when switching cameras
         has_focus_area = false;
@@ -1540,6 +1590,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             orientationEventListener.disable();
             orientationEventListener = null;
         }
+        closing_camera = false;
         if( MyDebug.LOG ) {
             Log.d(TAG, "closeCamera: total time: " + (System.currentTimeMillis() - debug_time));
         }
@@ -1626,6 +1677,13 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             debug_time = System.currentTimeMillis();
         }
         // n.b., no need to check for app_is_paused - we check for is_paused below, which covers that
+        if( camera_controller != null && camera_open_state == CameraOpenState.CAMERAOPENSTATE_OPENED ) {
+            // camera is already open - e.g., we're resuming after recording video in the background,
+            // where the preview was intentionally not paused
+            if( MyDebug.LOG )
+                Log.d(TAG, "camera already open");
+            return;
+        }
         if( applicationInterface.isPreviewInBackground() ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "don't open camera as preview in background");
@@ -6058,6 +6116,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         VideoFileInfo info = createVideoFile(profile.fileExtension);
         if( info == null ) {
             videoFileInfo = new VideoFileInfo();
+            final boolean was_recording_in_background = this.keep_recording_in_background;
+            stopBackgroundRecordingService();
+            if( was_recording_in_background && camera_controller != null && !closing_camera ) {
+                closeCamera(false, null);
+            }
             applicationInterface.onFailedCreateVideoFileError();
             applicationInterface.cameraInOperation(false, true);
         }
@@ -6275,7 +6338,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 applicationInterface.deleteUnusedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
                 videoFileInfo = new VideoFileInfo();
                 applicationInterface.cameraInOperation(false, true);
-                this.reconnectCamera(true);
+                this.reconnectAfterVideoStartFailure();
             }
             catch(CameraControllerException e) {
                 MyDebug.logStackTrace(TAG, "camera exception starting video recorder", e);
@@ -6298,7 +6361,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 applicationInterface.deleteUnusedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
                 videoFileInfo = new VideoFileInfo();
                 applicationInterface.cameraInOperation(false, true);
-                this.reconnectCamera(true);
+                this.reconnectAfterVideoStartFailure();
                 this.showToast(null, R.string.video_no_free_space);
             }
         }
@@ -6321,6 +6384,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         video_start_time_set = true;
         video_time_last_maxfilesize_restart = max_filesize_restart ? video_accumulated_time : 0;
         applicationInterface.startedVideo();
+        if( isBackgroundRecordingEnabled() ) {
+            // Start the foreground service now while the app is in the foreground, so that the
+            // camera and microphone can continue to be used when the app goes into the background.
+            VideoRecordingService.startRecording(getContext());
+        }
         // Don't send intent for ACTION_MEDIA_SCANNER_SCAN_FILE yet - wait until finished, so we get completed file.
         // Don't do any further calls after applicationInterface.startedVideo() that might throw an error - instead video error
         // should be handled by including a call to stopVideo() (since the video_recorder has started).
@@ -6417,7 +6485,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         applicationInterface.deleteUnusedVideo(videoFileInfo.video_method, videoFileInfo.video_uri, videoFileInfo.video_filename);
         videoFileInfo = new VideoFileInfo();
         applicationInterface.cameraInOperation(false, true);
-        this.reconnectCamera(true);
+        this.reconnectAfterVideoStartFailure();
     }
 
     /** Pauses the video recording - or unpauses if already paused.
@@ -8031,12 +8099,37 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         return camera_controller.getAPI();
     }
 
+    /** Whether the user preference is enabled to keep video recording alive in the background,
+     *  and the camera API supports it (requires Camera2 API / TextureView preview).
+     */
+    public boolean isBackgroundRecordingEnabled() {
+        return using_android_l && applicationInterface.getVideoBackgroundRecordingPref();
+    }
+
+    /** Whether video is currently recording and should continue if the app goes into the background.
+     */
+    public boolean isRecordingInBackgroundSupported() {
+        return isVideoRecording() && isBackgroundRecordingEnabled();
+    }
+
+    /** Called by MainActivity.onPause() when video recording should continue in the background,
+     *  instead of calling onPause() (which would close the camera and stop recording).
+     */
+    public void onPauseForBackgroundRecording() {
+        if( MyDebug.LOG )
+            Log.d(TAG, "onPauseForBackgroundRecording");
+        this.keep_recording_in_background = true;
+        // note, deliberately don't set is_paused or app_is_paused, and don't call
+        // camera_controller.appIsPaused(), so that the Camera2 capture session stays active
+    }
+
     /** Call when activity is resumed.
      */
     public void onResume() {
         if( MyDebug.LOG )
             Log.d(TAG, "onResume");
         recreatePreviewBitmap();
+        this.keep_recording_in_background = false;
         this.app_is_paused = false;
         this.is_paused = false;
         cameraSurface.onResume();
@@ -8074,6 +8167,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     public void onPause(boolean activity_is_pausing) {
         if( MyDebug.LOG )
             Log.d(TAG, "onPause");
+        this.keep_recording_in_background = false;
         this.is_paused = true;
         if( activity_is_pausing ) {
             this.app_is_paused = true; // note, if activity_is_paused==false, we don't change app_is_paused, in case app was paused indicated via a separate call to onPause
