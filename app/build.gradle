@@ -2,6 +2,7 @@ apply plugin: 'com.android.application'
 
 android {
     compileSdk = 37
+    compileSdkMinor = 2
     compileOptions.encoding = 'UTF-8'
 
     defaultConfig {
@@ -17,7 +18,7 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.txt'
         }
     }
@@ -28,11 +29,18 @@ android {
     useLibrary 'android.test.runner'
     useLibrary 'android.test.base'
     lint {
-        abortOnError false
-        checkReleaseBuilds false
+        abortOnError = false
+        checkReleaseBuilds = false
     }
-    namespace 'net.sourceforge.opencamera'
+    namespace = 'net.sourceforge.opencamera'
     buildFeatures {
+    }
+    // This app has no native/NDK code: strip any native libraries that might be pulled in transitively.
+    packaging {
+        jniLibs {
+            excludes += ['**/*.so']
+            useLegacyPackaging = false
+        }
     }
     //useLibrary 'android.test.mock'
 }

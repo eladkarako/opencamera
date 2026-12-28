@@ -8,6 +8,7 @@ _other/
 _saved/
 
 .gradle/
+.kotlin/
 
 .idea/*
 !.idea/inspectionProfiles

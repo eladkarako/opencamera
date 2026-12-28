@@ -90,3 +90,26 @@ the existing, and familiar behavior kept
 - `VideoRecordingService`
 - foreground service/wake lock handling
 - and test hooks (`refreshPreviewBitmapTaskIsRunning()`, `ImageSaver` test flags and queue APIs, etc.) 
+
+<hr/>
+
+`202612281303__test_app-debug.apk` is a third modification that would be consider just a graceful upgrade of some of the libs and stripping debug symbols out.
+
+Updated:  
+- Gradle wrapper: `9.9.3` → `9.9.4` (new distribution downloaded and used for the build)
+- `foojay resolver` plugin: `0.8.0` → `1.0.0` in `settings.gradle`
+- Android SDK platform: added `compileSdkMinor = 2` in `app/build.gradle` to compile against the newest installed platform (`android-37.2`)
+- NDK stripping: added packaging config in `app/build.gradle` to exclude all native libraries (`**/*.so`) and disable legacy JNI packaging. The project has no C/C++/NDK sources and no .so files; the built APK contains 0 native entries.
+- Gradle 10 cleanup: converted deprecated Groovy space-assignment syntax (`minifyEnabled`, `abortOnError`, `checkReleaseBuilds`, `namespace`) to `=` assignments.
+
+all other libs are already at latest stable versions (checked online against Google Maven / Maven Central):  
+- AGP 9.5.3 — latest stable (9.6.0-rc01 is pre-release)
+- `androidx.appcompat:appcompat` 1.8.0
+- `androidx.legacy:legacy-support-v4` 1.0.0
+- `androidx.exifinterface:exifinterface` 1.4.2
+- `kotlinx-coroutines-android` 1.11.0 — latest stable (1.12.0-rc01 is pre-release)
+- `junit:junit` 4.13.2
+- `androidx.test.ext:junit` 1.3.0
+- `androidx.test:runner` / rules 1.7.0
+- `androidx.test.espresso:espresso-core` 3.7.0
+
