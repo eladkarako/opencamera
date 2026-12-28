@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.cameracontroller;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyDebug;
 
 import java.io.IOException;
@@ -13,10 +14,11 @@ import android.hardware.Camera.AutoFocusMoveCallback;
 import android.location.Location;
 import android.media.MediaRecorder;
 import android.os.Build;
-import android.os.Handler;
 import android.util.Log;
 import android.view.SurfaceHolder;
 import android.view.TextureView;
+
+import kotlinx.coroutines.Job;
 
 /** Provides support using Android's original camera API
  *  android.hardware.Camera.
@@ -44,8 +46,7 @@ public class CameraController1 extends CameraController {
     private double expo_bracketing_stops = 2.0;
 
     private static final long autofocus_timeout_c = 2000;
-    private Handler autofocus_timeout_handler; // handler for tracking autofocus timeout
-    private Runnable autofocus_timeout_runnable; // runnable set for tracking autofocus timeout
+    private Job autofocus_timeout_job; // coroutine job for tracking autofocus timeout
 
     // we keep track of some camera settings rather than reading from Camera.getParameters() every time. Firstly this is important
     // for performance (affects UI rendering times, e.g., see profiling of GPU rendering). Secondly runtimeexceptions from
@@ -1230,19 +1231,15 @@ public class CameraController1 extends CameraController {
                 parameters.setFlashMode(Camera.Parameters.FLASH_MODE_OFF);
                 setCameraParameters(parameters);
                 // need to set the correct flash mode after a delay
-                Handler handler = new Handler();
-                handler.postDelayed(new Runnable(){
-                    @Override
-                    public void run(){
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "now set actual flash mode after turning torch off");
-                        if( camera != null ) { // make sure camera wasn't released in the meantime (has a Google Play crash as a result of this)
-                            Camera.Parameters parameters = getParameters();
-                            parameters.setFlashMode(flash_mode);
-                            setCameraParameters(parameters);
-                        }
+                AppCoroutines.launchMainDelayed(100, () -> {
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "now set actual flash mode after turning torch off");
+                    if( camera != null ) { // make sure camera wasn't released in the meantime (has a Google Play crash as a result of this)
+                        Camera.Parameters new_parameters = getParameters();
+                        new_parameters.setFlashMode(flash_mode);
+                        setCameraParameters(new_parameters);
                     }
-                }, 100);
+                });
             }
             else {
                 parameters.setFlashMode(flash_mode);
@@ -1642,14 +1639,14 @@ public class CameraController1 extends CameraController {
             Log.d(TAG, "autoFocus");
         class MyAutoFocusCallback implements Camera.AutoFocusCallback {
             boolean done_autofocus = false;
-            private final Handler handler = new Handler();
+            Job timeout_job;
             private final Runnable runnable = new Runnable() {
                 @Override
                 public void run() {
                     if( MyDebug.LOG )
                         Log.d(TAG, "autofocus timeout check");
-                    autofocus_timeout_runnable = null;
-                    autofocus_timeout_handler = null;
+                    timeout_job = null;
+                    autofocus_timeout_job = null;
                     if( !done_autofocus ) {
                         Log.e(TAG, "autofocus timeout!");
                         done_autofocus = true;
@@ -1659,16 +1656,17 @@ public class CameraController1 extends CameraController {
             };
 
             private void setTimeout() {
-                handler.postDelayed(runnable, autofocus_timeout_c); // set autofocus timeout
+                timeout_job = AppCoroutines.launchMainDelayed(autofocus_timeout_c, runnable); // set autofocus timeout
+                autofocus_timeout_job = timeout_job;
             }
 
             @Override
             public void onAutoFocus(boolean success, Camera camera) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "autoFocus.onAutoFocus");
-                handler.removeCallbacks(runnable);
-                autofocus_timeout_runnable = null;
-                autofocus_timeout_handler = null;
+                AppCoroutines.cancel(timeout_job);
+                timeout_job = null;
+                autofocus_timeout_job = null;
                 // in theory we should only ever get one call to onAutoFocus(), but some Samsung phones at least can call the callback multiple times
                 // see http://stackoverflow.com/questions/36316195/take-picture-fails-on-samsung-phones
                 // needed to fix problem on Samsung S7 with flash auto/on and continuous picture focus where it would claim failed to take picture even though it'd succeeded,
@@ -1685,8 +1683,6 @@ public class CameraController1 extends CameraController {
             }
         }
         MyAutoFocusCallback camera_cb = new MyAutoFocusCallback();
-        autofocus_timeout_handler = camera_cb.handler;
-        autofocus_timeout_runnable = camera_cb.runnable;
 
         try {
             camera_cb.setTimeout();
@@ -1696,13 +1692,9 @@ public class CameraController1 extends CameraController {
             // just in case? We got a RuntimeException report here from 1 user on Google Play:
             // 21 Dec 2013, Xperia Go, Android 4.1
             MyDebug.logStackTrace(TAG, "runtime exception from autoFocus", e);
-            if( autofocus_timeout_handler != null ) {
-                if( autofocus_timeout_runnable != null ) {
-                    autofocus_timeout_handler.removeCallbacks(autofocus_timeout_runnable);
-                    autofocus_timeout_runnable = null;
-                }
-                autofocus_timeout_handler = null;
-            }
+            AppCoroutines.cancel(camera_cb.timeout_job);
+            camera_cb.timeout_job = null;
+            autofocus_timeout_job = null;
             // should call the callback, so the application isn't left waiting (e.g., when we autofocus before trying to take a photo)
             cb.onAutoFocus(false);
         }
@@ -1717,13 +1709,10 @@ public class CameraController1 extends CameraController {
     public void cancelAutoFocus() {
         try {
             camera.cancelAutoFocus();
-            if( autofocus_timeout_handler != null ) {
-                if( autofocus_timeout_runnable != null ) {
-                    // so we don't trigger autofocus timeout
-                    autofocus_timeout_handler.removeCallbacks(autofocus_timeout_runnable);
-                    autofocus_timeout_runnable = null;
-                }
-                autofocus_timeout_handler = null;
+            if( autofocus_timeout_job != null ) {
+                // so we don't trigger autofocus timeout
+                AppCoroutines.cancel(autofocus_timeout_job);
+                autofocus_timeout_job = null;
             }
         }
         catch(RuntimeException e) {
@@ -1835,17 +1824,13 @@ public class CameraController1 extends CameraController {
                             MyDebug.logStackTrace(TAG, "CameraControllerException trying to startPreview", e);
                         }
 
-                        Handler handler = new Handler();
-                        handler.postDelayed(new Runnable(){
-                            @Override
-                            public void run(){
-                                if( MyDebug.LOG )
-                                    Log.d(TAG, "take picture after delay for next expo");
-                                if( camera != null ) { // make sure camera wasn't released in the meantime
-                                    takePictureNow(picture, error);
-                                }
+                        AppCoroutines.launchMainDelayed(1000, () -> {
+                            if( MyDebug.LOG )
+                                Log.d(TAG, "take picture after delay for next expo");
+                            if( camera != null ) { // make sure camera wasn't released in the meantime
+                                takePictureNow(picture, error);
                             }
-                        }, 1000);
+                        });
                     }
                 }
                 else {
@@ -1931,17 +1916,13 @@ public class CameraController1 extends CameraController {
                 Log.d(TAG, "front screen flash");
             picture.onFrontScreenTurnOn();
             // take picture after a delay, to allow autoexposure and autofocus to update (unlike CameraController2, we can't tell when this happens, so we just wait for a fixed delay)
-            Handler handler = new Handler();
-            handler.postDelayed(new Runnable(){
-                @Override
-                public void run(){
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "take picture after delay for front screen flash");
-                    if( camera != null ) { // make sure camera wasn't released in the meantime
-                        takePictureNow(picture, error);
-                    }
+            AppCoroutines.launchMainDelayed(1000, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "take picture after delay for front screen flash");
+                if( camera != null ) { // make sure camera wasn't released in the meantime
+                    takePictureNow(picture, error);
                 }
-            }, 1000);
+            });
             return;
         }
         takePictureNow(picture, error);

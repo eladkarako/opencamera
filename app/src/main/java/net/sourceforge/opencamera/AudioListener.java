@@ -7,14 +7,16 @@ import android.util.Log;
 
 import androidx.annotation.RequiresPermission;
 
+import kotlinx.coroutines.Job;
+
 /** Sets up a listener to listen for noise level.
  */
 class AudioListener {
     private static final String TAG = "AudioListener";
     private volatile boolean is_running = true; // should be volatile, as used to communicate between threads
     private int buffer_size = -1;
-    private AudioRecord ar; // modification to ar should always be synchronized (on AudioListener.this), as the ar can be released in the AudioListener's own thread
-    private Thread thread;
+    private AudioRecord ar; // modification to ar should always be synchronized (on AudioListener.this), as the ar can be released in the AudioListener's own coroutine
+    private Job job;
 
     public interface AudioListenerCallback {
         void onAudio(int level);
@@ -44,10 +46,7 @@ class AudioListener {
                 return;
             }
 
-            synchronized(AudioListener.this) {
-                ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sample_rate, channel_config, audio_format, buffer_size);
-                AudioListener.this.notifyAll(); // probably not needed currently as no thread should be waiting for creation, but just for consistency
-            }
+            ar = new AudioRecord(MediaRecorder.AudioSource.MIC, sample_rate, channel_config, audio_format, buffer_size);
         }
         catch(Exception e) {
             MyDebug.logStackTrace(TAG, "failed to create audiorecord", e);
@@ -64,7 +63,6 @@ class AudioListener {
                 Log.e(TAG, "audiorecord failed to initialise");
                 ar.release();
                 ar = null;
-                AudioListener.this.notifyAll(); // again probably not needed, but just in case
                 return;
             }
         }
@@ -72,36 +70,21 @@ class AudioListener {
         final short[] buffer = new short[buffer_size];
         ar.startRecording();
 
-        this.thread = new Thread() {
+        // n.b., not good practice to start work in constructors, so we require the caller to call start() instead
+        final AudioRecord audio_record = ar;
+        final Runnable listen_task = new Runnable() {
             @Override
             public void run() {
-                /*int sample_delay = (1000 * buffer_size) / sample_rate;
-                if( MyDebug.LOG )
-                    Log.e(TAG, "sample_delay: " + sample_delay);*/
-
                 while( is_running ) {
-                    /*try{
-                        Thread.sleep(sample_delay);
-                    }
-                    catch(InterruptedException e) {
-                        MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
-                    }*/
                     try {
-                        int n_read = ar.read(buffer, 0, buffer_size);
+                        int n_read = audio_record.read(buffer, 0, buffer_size);
                         if( n_read > 0 ) {
                             int average_noise = 0;
-                            int max_noise = 0;
                             for(int i=0;i<n_read;i++){
                                 int value = Math.abs(buffer[i]);
                                 average_noise += value;
-                                max_noise = Math.max(max_noise, value);
                             }
                             average_noise /= n_read;
-                            /*if( MyDebug.LOG ) {
-                                Log.d(TAG, "n_read: " + n_read);
-                                Log.d(TAG, "average noise: " + average_noise);
-                                Log.d(TAG, "max noise: " + max_noise);
-                            }*/
                             cb.onAudio(average_noise);
                         }
                         else {
@@ -123,14 +106,18 @@ class AudioListener {
                 synchronized(AudioListener.this) {
                     if( MyDebug.LOG )
                         Log.d(TAG, "release ar");
-                    ar.release();
-                    ar = null;
-                    AudioListener.this.notifyAll(); // notify in case release() is waiting
+                    audio_record.release();
+                    if( ar == audio_record ) {
+                        ar = null;
+                    }
                 }
             }
         };
-        // n.b., not good practice to start threads in constructors, so we require the caller to call start() instead
+        // store the task; start() launches it on the IO dispatcher
+        this.start_task = listen_task;
     }
+
+    private Runnable start_task;
 
     /**
      * @return Whether the audio recorder was created successfully.
@@ -148,8 +135,8 @@ class AudioListener {
     void start() {
         if( MyDebug.LOG )
             Log.d(TAG, "start");
-        if( thread != null ) {
-            thread.start();
+        if( job == null && start_task != null ) {
+            job = AppCoroutines.launchIO(start_task);
         }
     }
     
@@ -162,20 +149,20 @@ class AudioListener {
             Log.d(TAG, "wait_until_done: " + wait_until_done);
         }
         is_running = false;
-        thread = null;
+        Job job_to_wait = job;
+        job = null;
+        start_task = null;
         if( wait_until_done ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "wait until audio listener is freed");
+            AppCoroutines.joinBlocking(job_to_wait, 2000);
+            // If the read did not return in time, make sure the recorder is still released.
             synchronized(AudioListener.this) {
-                while( ar != null ) {
+                if( ar != null ) {
                     if( MyDebug.LOG )
-                        Log.d(TAG, "ar still not freed, so wait");
-                    try {
-                        AudioListener.this.wait();
-                    }
-                    catch(InterruptedException e) {
-                        MyDebug.logStackTrace(TAG, "interrupted while waiting for audio recorder to be freed", e);
-                    }
+                        Log.d(TAG, "forcing release of ar");
+                    ar.release();
+                    ar = null;
                 }
             }
             if( MyDebug.LOG )

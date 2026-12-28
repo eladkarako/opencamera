@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.remotecontrol;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyDebug;
 
 import android.Manifest;
@@ -18,7 +19,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Binder;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
 
 import androidx.annotation.RequiresApi;
@@ -30,8 +30,6 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.UUID;
 
 @RequiresApi(api = Build.VERSION_CODES.S)
@@ -44,7 +42,6 @@ public class BluetoothLeService extends Service {
     private String device_address;
     private BluetoothGatt bluetoothGatt;
     private String remote_device_type;
-    private final Handler bluetoothHandler = new Handler();
     private final HashMap<String, BluetoothGattCharacteristic> subscribed_characteristics = new HashMap<>();
     private final List<BluetoothGattCharacteristic> charsToSubscribe = new ArrayList<>();
 
@@ -106,19 +103,16 @@ public class BluetoothLeService extends Service {
         }
 
         // Stops scanning after a pre-defined scan period.
-        bluetoothHandler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                // Check for Android 12 Bluetooth permission just in case (and for Android lint error)
-                if( DeviceScanner.useAndroid12BluetoothPermissions() ) {
-                    if( ContextCompat.checkSelfPermission(BluetoothLeService.this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ) {
-                        Log.e(TAG, "bluetooth scan permission not granted!");
-                        return;
-                    }
+        AppCoroutines.launchMainDelayed(10000, () -> {
+            // Check for Android 12 Bluetooth permission just in case (and for Android lint error)
+            if( DeviceScanner.useAndroid12BluetoothPermissions() ) {
+                if( ContextCompat.checkSelfPermission(BluetoothLeService.this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED ) {
+                    Log.e(TAG, "bluetooth scan permission not granted!");
+                    return;
                 }
-                bluetoothAdapter.stopLeScan(null);
             }
-        }, 10000);
+            bluetoothAdapter.stopLeScan(null);
+        });
         bluetoothAdapter.startLeScan(null);
     }
 
@@ -173,14 +167,11 @@ public class BluetoothLeService extends Service {
                 Log.e(TAG, "don't attempt to reconnect when service not bound");
             }
 
-            Timer timer = new Timer();
-            timer.schedule(new TimerTask() {
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "Attempting to reconnect to remote.");
-                    connect(device_address);
-                }
-            }, 5000);
+            AppCoroutines.launchMainDelayed(5000, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "Attempting to reconnect to remote.");
+                connect(device_address);
+            });
         }
 
         @Override
@@ -454,14 +445,11 @@ public class BluetoothLeService extends Service {
         if( device == null ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "device not found");
-            Handler handler = new Handler();
-            handler.postDelayed(new Runnable() {
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "attempt to connect to remote");
-                    connect(address);
-                }
-            }, 5000);
+            AppCoroutines.launchMainDelayed(5000, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "attempt to connect to remote");
+                connect(address);
+            });
             return false;
         }
 

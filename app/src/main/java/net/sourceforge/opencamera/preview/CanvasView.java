@@ -1,13 +1,15 @@
 package net.sourceforge.opencamera.preview;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyDebug;
 import android.content.Context;
 import android.graphics.Canvas;
-import android.os.Handler;
 import android.util.Log;
 import android.view.View;
 
 import androidx.annotation.NonNull;
+
+import kotlinx.coroutines.Job;
 
 /** View for on top of the Preview - this just redirects to Preview.onDraw to do the
  *  work. Only used if using a MyTextureView (if using MySurfaceView, then that
@@ -19,7 +21,7 @@ public class CanvasView extends View {
 
     private final Preview preview;
     private final int [] measure_spec = new int[2];
-    private final Handler handler = new Handler();
+    private Job tickJob;
     private final Runnable tick;
 
     CanvasView(Context context, final Preview preview) {
@@ -38,7 +40,6 @@ public class CanvasView extends View {
 					Log.d(TAG, "invalidate()");*/
                 preview.test_ticker_called = true;
                 invalidate();
-                handler.postDelayed(this, preview.getFrameRate());
             }
         };
     }
@@ -61,12 +62,14 @@ public class CanvasView extends View {
     void onPause() {
         if( MyDebug.LOG )
             Log.d(TAG, "onPause()");
-        handler.removeCallbacks(tick);
+        AppCoroutines.cancel(tickJob);
+        tickJob = null;
     }
 
     void onResume() {
         if( MyDebug.LOG )
             Log.d(TAG, "onResume()");
-        tick.run();
+        AppCoroutines.cancel(tickJob);
+        tickJob = AppCoroutines.launchMainPeriodic(0, preview.getFrameRate(), tick);
     }
 }

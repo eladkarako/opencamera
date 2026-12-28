@@ -103,7 +103,7 @@ public class JavaImageProcessing {
 
     /** Generic thread to apply a Java function to a bunch of pixels.
      */
-    private static class ApplyFunctionThread extends Thread {
+    private static class ApplyFunctionThread implements Runnable {
         private final int thread_index;
         private final ApplyFunctionInterface function;
         private final CachedBitmap input;
@@ -122,7 +122,6 @@ public class JavaImageProcessing {
         }
 
         ApplyFunctionThread(int thread_index, ApplyFunctionInterface function, Bitmap bitmap, int start_x, int start_y, int stop_x, int stop_y) {
-            super("ApplyFunctionThread");
             /*if( MyDebug.LOG ) {
                 Log.d(TAG, "    thread_index: " + thread_index);
                 Log.d(TAG, "    start_x: " + start_x);
@@ -155,6 +154,7 @@ public class JavaImageProcessing {
             this.output_start_y = output_start_y;
         }
 
+        @Override
         public void run() {
             /*if( MyDebug.LOG )
                 Log.d(TAG, "ApplyFunctionThread.run");*/
@@ -243,21 +243,12 @@ public class JavaImageProcessing {
             st_indx = nd_indx;
         }
         if( MyDebug.LOG )
-            Log.d(TAG, "start threads");
+            Log.d(TAG, "start coroutine pixel workers");
+        java.util.List<Runnable> tasks = new java.util.ArrayList<>(n_threads);
         for(int i=0;i<n_threads;i++) {
-            threads[i].start();
+            tasks.add(threads[i]);
         }
-        if( MyDebug.LOG )
-            Log.d(TAG, "wait for threads to complete");
-        try {
-            for(int i=0;i<n_threads;i++) {
-                threads[i].join();
-            }
-        }
-        catch(InterruptedException e) {
-            Log.e(TAG, "applyFunction threads interrupted");
-            throw new RuntimeException(e);
-        }
+        net.sourceforge.opencamera.AppCoroutines.runParallelBlocking(tasks);
 
         //function.init(1);
         //ApplyFunctionThread thread = new ApplyFunctionThread(0, function, bitmap, start_x, start_y, stop_x, stop_y);

@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.preview;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.JavaImageFunctionsHDR;
 import net.sourceforge.opencamera.JavaImageFunctionsPreview;
 import net.sourceforge.opencamera.JavaImageProcessing;
@@ -36,11 +37,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.Timer;
-import java.util.TimerTask;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
+
+import kotlinx.coroutines.Job;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
@@ -66,12 +64,10 @@ import android.location.Location;
 import android.media.CamcorderProfile;
 import android.media.MediaRecorder;
 import android.net.Uri;
-import android.os.AsyncTask;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 //import android.os.Environment;
-import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 
 import androidx.annotation.NonNull;
@@ -193,9 +189,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         CAMERAOPENSTATE_OPENED, // either the camera is open (if camera_controller!=null) or we failed to open the camera (if camera_controller==null)
         CAMERAOPENSTATE_CLOSING // the camera is currently being closed (on a background thread)
     }
-    private CameraOpenState camera_open_state = CameraOpenState.CAMERAOPENSTATE_CLOSED;
-    private AsyncTask<Void, Void, CameraController> open_camera_task; // background task used for opening camera
-    private CloseCameraTask close_camera_task; // background task used for closing camera
+    private volatile CameraOpenState camera_open_state = CameraOpenState.CAMERAOPENSTATE_CLOSED;
+    private Job open_camera_job; // background coroutine used for opening camera
+    private boolean open_camera_cancelled; // set if paused while opening camera in background
+    private Job close_camera_job; // background coroutine used for closing camera
+    private boolean close_camera_reopen; // if set to true, reopen the camera once closed
     private boolean has_permissions = true; // whether we have permissions necessary to operate the camera (camera, storage); assume true until we've been denied one of them
     private boolean is_video;
     private volatile MediaRecorder video_recorder; // must be volatile for test project reading the state
@@ -250,15 +248,13 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private static final int PHASE_TAKING_PHOTO = 2;
     private static final int PHASE_PREVIEW_PAUSED = 3; // the paused state after taking a photo
     private volatile int phase = PHASE_NORMAL; // must be volatile for test project reading the state
-    private final Timer takePictureTimer = new Timer();
-    private TimerTask takePictureTimerTask;
-    private final Timer beepTimer = new Timer();
-    private TimerTask beepTimerTask;
-    private final Timer flashVideoTimer = new Timer();
-    private TimerTask flashVideoTimerTask;
+    private Job takePictureJob;
+    private Job beepJob;
+    private Job flashVideoJob;
+    private Job flashVideoRestoreJob;
+    private String flash_video_restore_value;
     private final IntentFilter battery_ifilter = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
-    private final Timer batteryCheckVideoTimer = new Timer();
-    private TimerTask batteryCheckVideoTimerTask;
+    private Job batteryCheckVideoJob;
     private long take_photo_time; // if taking photo on timer, planned time when we'll take the photo
     private long last_take_photo_time = -1; // last time we called takePhoto()
     private int remaining_repeat_photos;
@@ -414,8 +410,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
      * autofocus_in_continuous_mode is set to true when this happens; the runnable reset_continuous_focus_runnable
      * switches back to continuous mode.
      */
-    private final Handler reset_continuous_focus_handler = new Handler();
-    private Runnable reset_continuous_focus_runnable;
+    private Job reset_continuous_focus_job;
     private boolean autofocus_in_continuous_mode;
     private boolean focus_set_for_target_distance; // if true, then the focus has been set to manual focus distance for the target (for focus bracketing)
     private long focus_set_for_target_distance_ms; // time when focus_set_for_target_distance last changed
@@ -1205,13 +1200,19 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             return;
         }
         applicationInterface.stoppingVideo();
-        if( flashVideoTimerTask != null ) {
-            flashVideoTimerTask.cancel();
-            flashVideoTimerTask = null;
+        if( flashVideoJob != null ) {
+            AppCoroutines.cancel(flashVideoJob);
+            flashVideoJob = null;
         }
-        if( batteryCheckVideoTimerTask != null ) {
-            batteryCheckVideoTimerTask.cancel();
-            batteryCheckVideoTimerTask = null;
+        if( flashVideoRestoreJob != null ) {
+            // finish restoring the flash now, rather than leaving the torch on
+            AppCoroutines.cancel(flashVideoRestoreJob);
+            flashVideoRestoreJob = null;
+            restoreVideoFlash();
+        }
+        if( batteryCheckVideoJob != null ) {
+            AppCoroutines.cancel(batteryCheckVideoJob);
+            batteryCheckVideoJob = null;
         }
         if( !from_restart ) {
             remaining_restart_video = 0;
@@ -1435,59 +1436,6 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         void onClosed();
     }
 
-    private class CloseCameraTask extends AsyncTask<Void, Void, Void> {
-        private static final String TAG = "CloseCameraTask";
-
-        boolean reopen; // if set to true, reopen the camera once closed
-
-        final CameraController camera_controller_local;
-        final CloseCameraCallback closeCameraCallback;
-
-        CloseCameraTask(CameraController camera_controller_local, CloseCameraCallback closeCameraCallback) {
-            this.camera_controller_local = camera_controller_local;
-            this.closeCameraCallback = closeCameraCallback;
-        }
-
-        @Override
-        protected Void doInBackground(Void... voids) {
-            long debug_time = 0;
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "doInBackground, async task: " + this);
-                debug_time = System.currentTimeMillis();
-            }
-            camera_controller_local.stopPreview();
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "time to stop preview: " + (System.currentTimeMillis() - debug_time));
-            }
-            camera_controller_local.release();
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "time to release camera controller: " + (System.currentTimeMillis() - debug_time));
-            }
-            return null;
-        }
-
-        /** The system calls this to perform work in the UI thread and delivers
-         * the result from doInBackground() */
-        protected void onPostExecute(Void result) {
-            if( MyDebug.LOG )
-                Log.d(TAG, "onPostExecute, async task: " + this);
-            camera_open_state = CameraOpenState.CAMERAOPENSTATE_CLOSED;
-            close_camera_task = null; // just to be safe
-            if( closeCameraCallback != null ) {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "onPostExecute, calling closeCameraCallback.onClosed");
-                closeCameraCallback.onClosed();
-            }
-            if( reopen ) {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "onPostExecute, reopen camera");
-                openCamera();
-            }
-            if( MyDebug.LOG )
-                Log.d(TAG, "onPostExecute done, async task: " + this);
-        }
-    }
-
     /** Closes the camera.
      * @param async Whether to close the camera on a background thread.
      * @param closeCameraCallback If async is true, closeCameraCallback.onClosed() will be called,
@@ -1521,10 +1469,10 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             continuous_focus_move_is_started = false;
             applicationInterface.onContinuousFocusMove(false);
         }
-        if( zoom_transition_runnable != null ) {
-            // cancel an existing runnable
-            zoom_transition_handler.removeCallbacks(zoom_transition_runnable);
-            zoom_transition_runnable = null;
+        if( zoom_transition_job != null ) {
+            // cancel an existing zoom transition
+            AppCoroutines.cancel(zoom_transition_job);
+            zoom_transition_job = null;
         }
         applicationInterface.cameraClosed();
         cancelTimer();
@@ -1556,8 +1504,42 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     if( MyDebug.LOG )
                         Log.d(TAG, "close camera on background async");
                     camera_open_state = CameraOpenState.CAMERAOPENSTATE_CLOSING;
-                    close_camera_task = new CloseCameraTask(camera_controller_local, closeCameraCallback);
-                    close_camera_task.execute();
+                    close_camera_reopen = false;
+                    final CloseCameraCallback callback = closeCameraCallback;
+                    close_camera_job = AppCoroutines.launchIO(() -> {
+                        long close_debug_time = 0;
+                        if( MyDebug.LOG ) {
+                            Log.d(TAG, "CloseCameraTask doInBackground");
+                            close_debug_time = System.currentTimeMillis();
+                        }
+                        camera_controller_local.stopPreview();
+                        if( MyDebug.LOG ) {
+                            Log.d(TAG, "time to stop preview: " + (System.currentTimeMillis() - close_debug_time));
+                        }
+                        camera_controller_local.release();
+                        if( MyDebug.LOG ) {
+                            Log.d(TAG, "time to release camera controller: " + (System.currentTimeMillis() - close_debug_time));
+                        }
+                        AppCoroutines.launchMain(() -> {
+                            if( MyDebug.LOG )
+                                Log.d(TAG, "CloseCameraTask onPostExecute");
+                            camera_open_state = CameraOpenState.CAMERAOPENSTATE_CLOSED;
+                            close_camera_job = null; // just to be safe
+                            if( callback != null ) {
+                                if( MyDebug.LOG )
+                                    Log.d(TAG, "CloseCameraTask calling closeCameraCallback.onClosed");
+                                callback.onClosed();
+                            }
+                            if( close_camera_reopen ) {
+                                close_camera_reopen = false;
+                                if( MyDebug.LOG )
+                                    Log.d(TAG, "CloseCameraTask reopen camera");
+                                openCamera();
+                            }
+                            if( MyDebug.LOG )
+                                Log.d(TAG, "CloseCameraTask done");
+                        });
+                    });
                 }
                 else {
                     if( MyDebug.LOG ) {
@@ -1600,11 +1582,13 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( MyDebug.LOG )
             Log.d(TAG, "cancelTimer()");
         if( this.isOnTimer() ) {
-            takePictureTimerTask.cancel();
-            takePictureTimerTask = null;
-            if( beepTimerTask != null ) {
-                beepTimerTask.cancel();
-                beepTimerTask = null;
+            if( takePictureJob != null ) {
+                AppCoroutines.cancel(takePictureJob);
+                takePictureJob = null;
+            }
+            if( beepJob != null ) {
+                AppCoroutines.cancel(beepJob);
+                beepJob = null;
             }
             this.phase = PHASE_NORMAL;
             if( MyDebug.LOG )
@@ -1868,58 +1852,43 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( use_background_thread ) {
             final int cameraId_f = cameraId;
             final String cameraIdSPhysical_f = cameraIdSPhysical;
-
-            open_camera_task = new AsyncTask<Void, Void, CameraController>() {
-                private static final String TAG = "Preview/openCamera";
-
-                @Override
-                protected CameraController doInBackground(Void... voids) {
+            open_camera_cancelled = false;
+            open_camera_job = AppCoroutines.launchIO(() -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "openCamera doInBackground");
+                final CameraController camera_controller_local = openCameraCore(cameraId_f, cameraIdSPhysical_f);
+                AppCoroutines.launchMain(() -> {
                     if( MyDebug.LOG )
-                        Log.d(TAG, "doInBackground, async task: " + this);
-                    return openCameraCore(cameraId_f, cameraIdSPhysical_f);
-                }
-
-                /** The system calls this to perform work in the UI thread and delivers
-                 * the result from doInBackground() */
-                protected void onPostExecute(CameraController camera_controller) {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "onPostExecute, async task: " + this);
-                    if( Preview.this.is_paused ) {
-                        // in theory if Preview.onPause was called, then we call open_camera_task.cancel() meaning
-                        // we should enter onCancelled() instead of onPostExecute() - but put this check just in case
+                        Log.d(TAG, "openCamera onPostExecute");
+                    if( Preview.this.is_paused || open_camera_cancelled ) {
+                        // this typically means the application has paused whilst we were opening camera in background - so should just
+                        // dispose of the camera controller
+                        if( MyDebug.LOG ) {
+                            Log.e(TAG, "opened camera but paused/cancelled");
+                            Log.d(TAG, "camera_controller: " + camera_controller_local);
+                        }
+                        if( camera_controller_local != null ) {
+                            // this is the local camera_controller, not Preview.this.camera_controller!
+                            camera_controller_local.release();
+                        }
+                        camera_open_state = CameraOpenState.CAMERAOPENSTATE_OPENED; // n.b., still set OPENED state - important for test thread to know that this callback is complete
+                        open_camera_cancelled = false;
+                        open_camera_job = null; // just to be safe
                         if( MyDebug.LOG )
-                            Log.e(TAG, "entered onPostExecute but is_paused");
-                        onCancelled(camera_controller);
+                            Log.d(TAG, "openCamera onCancelled done");
                         return;
                     }
                     // see note in openCameraCore() for why we set camera_controller here
-                    Preview.this.camera_controller = camera_controller;
+                    Preview.this.camera_controller = camera_controller_local;
                     cameraOpened();
                     // set camera_open_state after cameraOpened, just in case a non-UI thread is listening for this - also
                     // important for test code waitUntilCameraOpened(), as test code runs on a different thread
                     camera_open_state = CameraOpenState.CAMERAOPENSTATE_OPENED;
-                    open_camera_task = null; // just to be safe
+                    open_camera_job = null; // just to be safe
                     if( MyDebug.LOG )
-                        Log.d(TAG, "onPostExecute done, async task: " + this);
-                }
-
-                protected void onCancelled(CameraController camera_controller) {
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "onCancelled, async task: " + this);
-                        Log.d(TAG, "camera_controller: " + camera_controller);
-                    }
-                    // this typically means the application has paused whilst we were opening camera in background - so should just
-                    // dispose of the camera controller
-                    if( camera_controller != null ) {
-                        // this is the local camera_controller, not Preview.this.camera_controller!
-                        camera_controller.release();
-                    }
-                    camera_open_state = CameraOpenState.CAMERAOPENSTATE_OPENED; // n.b., still set OPENED state - important for test thread to know that this callback is complete
-                    open_camera_task = null; // just to be safe
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "onCancelled done, async task: " + this);
-                }
-            }.execute();
+                        Log.d(TAG, "openCamera onPostExecute done");
+                });
+            });
         }
         else {
             this.camera_controller = openCameraCore(cameraId, cameraIdSPhysical);
@@ -2414,27 +2383,19 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     final int delay = ( focus_value != null && focus_value.equals("focus_mode_continuous_picture") ) ? 1500 : 500;
                     if( MyDebug.LOG )
                         Log.d(TAG, "delay for take photo: " + delay);
-                    final Handler handler = new Handler();
-                    handler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            if( MyDebug.LOG )
-                                Log.d(TAG, "do automatic take picture");
-                            takePicture(false, false, false);
-                        }
-                    }, delay);
+                    AppCoroutines.launchMainDelayed(delay, () -> {
+                        if( MyDebug.LOG )
+                            Log.d(TAG, "do automatic take picture");
+                        takePicture(false, false, false);
+                    });
                 }
 
                 if( do_startup_focus ) {
-                    final Handler handler = new Handler();
-                    handler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            if( MyDebug.LOG )
-                                Log.d(TAG, "do startup autofocus");
+                    AppCoroutines.launchMainDelayed(500, () -> {
+                        if( MyDebug.LOG )
+                            Log.d(TAG, "do startup autofocus");
                             tryAutoFocus(true, false); // so we get the autofocus when starting up - we do this on a delay, as calling it immediately means the autofocus doesn't seem to work properly sometimes (at least on Galaxy Nexus)
-                        }
-                    }, 500);
+                    });
                 }
 
                 if( preview_opened != null ) {
@@ -2658,7 +2619,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             }
             if( this.using_face_detection ) {
                 class MyFaceDetectionListener implements CameraController.FaceDetectionListener {
-                    private final Handler handler = new Handler();
+                    private Job announce_job;
                     private int last_n_faces = -1;
                     private FaceLocation last_face_location = FaceLocation.FACELOCATION_UNSET;
 
@@ -2807,21 +2768,22 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                                         Log.d(TAG, string);
                                     // to avoid having a big queue of saying "one face detected, two faces detected" etc, we only report
                                     // after a delay, cancelling any that were previously queued
-                                    handler.removeCallbacksAndMessages(null);
-                                    handler.postDelayed(new Runnable() {
-                                        @Override
-                                        public void run() {
-                                            if( MyDebug.LOG ) {
-                                                Log.d(TAG, "announceForAccessibility: " + string_f);
-                                            }
-                                            // announceForAccessibility deprecated in Android 16 - but testing on Galaxy S24+ with talkback, setStateDescription has
-                                            // no effect (but announceForAccessibility is fine)
-                                            /*if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA )
-                                                Preview.this.getView().setStateDescription(string_f);
-                                            else*/
-                                                Preview.this.getView().announceForAccessibility(string_f);
+                                    if( announce_job != null ) {
+                                        AppCoroutines.cancel(announce_job);
+                                        announce_job = null;
+                                    }
+                                    announce_job = AppCoroutines.launchMainDelayed(500, () -> {
+                                        announce_job = null;
+                                        if( MyDebug.LOG ) {
+                                            Log.d(TAG, "announceForAccessibility: " + string_f);
                                         }
-                                    }, 500);
+                                        // announceForAccessibility deprecated in Android 16 - but testing on Galaxy S24+ with talkback, setStateDescription has
+                                        // no effect (but announceForAccessibility is fine)
+                                        /*if( Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA )
+                                            Preview.this.getView().setStateDescription(string_f);
+                                        else*/
+                                            Preview.this.getView().announceForAccessibility(string_f);
+                                    });
                                 }
 
                                 last_n_faces = n_faces;
@@ -4533,8 +4495,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
     }
 
-    private final Handler zoom_transition_handler = new Handler();
-    private Runnable zoom_transition_runnable;
+    private Job zoom_transition_job;
 
     private void zoomTo(int new_zoom_factor, boolean allow_smooth_zoom) {
         zoomTo(new_zoom_factor, allow_smooth_zoom, false);
@@ -4554,10 +4515,10 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             new_zoom_factor = 0;
         else if( new_zoom_factor > max_zoom_factor )
             new_zoom_factor = max_zoom_factor;
-        if( zoom_transition_runnable != null ) {
-            // cancel an existing runnable
-            zoom_transition_handler.removeCallbacks(zoom_transition_runnable);
-            zoom_transition_runnable = null;
+        if( zoom_transition_job != null ) {
+            // cancel an existing transition
+            AppCoroutines.cancel(zoom_transition_job);
+            zoom_transition_job = null;
         }
         // problem where we crashed due to calling this function with null camera should be fixed now, but check again just to be safe
         if( camera_controller != null ) {
@@ -4576,11 +4537,22 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     final long start_time = System.currentTimeMillis();
                     final long delay = 16;
 
-                    zoom_transition_runnable = new Runnable() {
+                    class ZoomTransition implements Runnable {
+                        boolean finished = false;
+
+                        private void cancelSelf() {
+                            finished = true;
+                            if( zoom_transition_job != null ) {
+                                AppCoroutines.cancel(zoom_transition_job);
+                                zoom_transition_job = null;
+                            }
+                        }
+
                         public void run() {
                             // check just in case camera is closed or changed to a state where has_zoom==false,
-                            // without cancelling the zoom_transition_runnable
+                            // without cancelling the zoom transition
                             if( camera_controller == null || !has_zoom ) {
+                                cancelSelf();
                                 return;
                             }
                             int this_zoom_value;
@@ -4598,12 +4570,16 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                             if( MyDebug.LOG )
                                 Log.d(TAG, "ZoomTo runnable, this_zoom_value: " + this_zoom_value);
                             camera_controller.setZoom(this_zoom_value, -1.0f);
-                            if( time < duration ) {
-                                zoom_transition_handler.postDelayed(this, delay);
+                            if( time >= duration ) {
+                                cancelSelf();
                             }
                         }
-                    };
-                    zoom_transition_runnable.run();
+                    }
+                    ZoomTransition transition = new ZoomTransition();
+                    transition.run(); // apply the first step immediately
+                    if( !transition.finished ) {
+                        zoom_transition_job = AppCoroutines.launchMainPeriodic(delay, delay, transition);
+                    }
                 }
                 else {
                     // if pinch zooming, pass through the "smooth" zoom factor so for Camera2 API we get perfectly smooth zoom, rather than it
@@ -5751,36 +5727,28 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             Log.d(TAG, "timer_delay: " + timer_delay);
         }
         this.phase = PHASE_TIMER;
-        class TakePictureTimerTask extends TimerTask {
-            public void run() {
-                if( beepTimerTask != null ) {
-                    beepTimerTask.cancel();
-                    beepTimerTask = null;
-                }
-                Activity activity = (Activity)Preview.this.getContext();
-                activity.runOnUiThread(new Runnable() {
-                    public void run() {
-                        // we run on main thread to avoid problem of camera closing at the same time
-                        // but still need to check that the camera hasn't closed or the task halted, since TimerTask.run() started
-                        if( camera_controller != null && takePictureTimerTask != null )
-                            takePicture(false, false, false);
-                        else {
-                            if( MyDebug.LOG )
-                                Log.d(TAG, "takePictureTimerTask: don't take picture, as already cancelled");
-                        }
-                    }
-                });
-            }
-        }
         take_photo_time = System.currentTimeMillis() + timer_delay;
         if( MyDebug.LOG )
             Log.d(TAG, "take photo at: " + take_photo_time);
 		/*if( !repeated ) {
 			showToast(take_photo_toast, R.string.started_timer);
 		}*/
-        takePictureTimer.schedule(takePictureTimerTask = new TakePictureTimerTask(), timer_delay);
+        takePictureJob = AppCoroutines.launchMainDelayed(timer_delay, () -> {
+            if( beepJob != null ) {
+                AppCoroutines.cancel(beepJob);
+                beepJob = null;
+            }
+            // we run on main thread to avoid problem of camera closing at the same time
+            // but still need to check that the camera hasn't closed or the task halted, since the timer started
+            if( camera_controller != null && takePictureJob != null )
+                takePicture(false, false, false);
+            else {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "takePictureTimerTask: don't take picture, as already cancelled");
+            }
+        });
 
-        class BeepTimerTask extends TimerTask {
+        class BeepTimerTask implements Runnable {
             private long remaining_time = timer_delay;
             public void run() {
                 if( remaining_time > 0 ) { // check in case this isn't cancelled by time we take the photo
@@ -5789,7 +5757,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 remaining_time -= 1000;
             }
         }
-        beepTimer.schedule(beepTimerTask = new BeepTimerTask(), 0, 1000);
+        beepJob = AppCoroutines.launchMainPeriodic(0, 1000, new BeepTimerTask());
     }
 
     private void flashVideo() {
@@ -5813,15 +5781,27 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         // turn on torch
         cancelAutoFocus();
         camera_controller.setFlashValue("flash_torch");
-        try {
-            Thread.sleep(100);
+        // turn off torch after a short delay (without blocking the UI thread)
+        flash_video_restore_value = flash_value_ui;
+        if( flashVideoRestoreJob != null ) {
+            AppCoroutines.cancel(flashVideoRestoreJob);
         }
-        catch(InterruptedException e) {
-            MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
+        flashVideoRestoreJob = AppCoroutines.launchMainDelayed(100, () -> {
+            flashVideoRestoreJob = null;
+            restoreVideoFlash();
+        });
+    }
+
+    private void restoreVideoFlash() {
+        if( camera_controller != null && flash_video_restore_value != null ) {
+            String restore_value = flash_video_restore_value;
+            flash_video_restore_value = null;
+            cancelAutoFocus();
+            camera_controller.setFlashValue(restore_value);
         }
-        // turn off torch
-        cancelAutoFocus();
-        camera_controller.setFlashValue(flash_value_ui);
+        else {
+            flash_video_restore_value = null;
+        }
     }
 
     private void onVideoInfo(int what, int extra) {
@@ -6286,43 +6266,6 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     failedToStartVideoRecorder(profile);
                 }
 
-				/*final MediaRecorder local_video_recorder_f = local_video_recorder;
-				new AsyncTask<Void, Void, Boolean>() {
-					private static final String TAG = "video_recorder.start";
-
-					@Override
-					protected Boolean doInBackground(Void... voids) {
-						if( MyDebug.LOG )
-							Log.d(TAG, "doInBackground, async task: " + this);
-						try {
-							local_video_recorder_f.start();
-						}
-						catch(RuntimeException e) {
-							// needed for emulator at least - although MediaRecorder not meant to work with emulator, it's good to fail gracefully
-                            MyDebug.logStackTrace(TAG, "runtime exception starting video recorder", e);
-							return false;
-						}
-						return true;
-					}
-
-					@Override
-					protected void onPostExecute(Boolean success) {
-						if( MyDebug.LOG ) {
-							Log.d(TAG, "onPostExecute, async task: " + this);
-							Log.d(TAG, "success: " + success);
-						}
-						 // still assign even if success==false, so failedToStartVideoRecorder() will release the video_recorder
-						Preview.this.video_recorder = local_video_recorder_f;
-						if( success ) {
-							videoRecordingStarted(max_filesize_restart);
-						}
-						else {
-							// told_app_starting must be true if we're here
-							applicationInterface.stoppingVideo();
-							failedToStartVideoRecorder(profile);
-						}
-					}
-				}.execute();*/
             }
             catch(IOException e) {
                 MyDebug.logStackTrace(TAG, "failed to save video", e);
@@ -6401,26 +6344,22 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         }
 
         if( applicationInterface.getVideoFlashPref() && supportsFlash() ) {
-            class FlashVideoTimerTask extends TimerTask {
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.e(TAG, "FlashVideoTimerTask");
-                    Activity activity = (Activity)Preview.this.getContext();
-                    activity.runOnUiThread(new Runnable() {
-                        public void run() {
-                            // we run on main thread to avoid problem of camera closing at the same time
-                            // but still need to check that the camera hasn't closed or the task halted, since TimerTask.run() started
-                            if( camera_controller != null && flashVideoTimerTask != null )
-                                flashVideo();
-                            else {
-                                if( MyDebug.LOG )
-                                    Log.d(TAG, "flashVideoTimerTask: don't flash video, as already cancelled");
-                            }
-                        }
-                    });
-                }
+            if( flashVideoJob != null ) {
+                AppCoroutines.cancel(flashVideoJob);
+                flashVideoJob = null;
             }
-            flashVideoTimer.schedule(flashVideoTimerTask = new FlashVideoTimerTask(), 0, 1000);
+            flashVideoJob = AppCoroutines.launchMainPeriodic(0, 1000, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "FlashVideoTimerTask");
+                // we run on main thread to avoid problem of camera closing at the same time
+                // but still need to check that the camera hasn't closed or the task halted
+                if( camera_controller != null && flashVideoJob != null )
+                    flashVideo();
+                else {
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "flashVideoTimerTask: don't flash video, as already cancelled");
+                }
+            });
         }
 
         if( applicationInterface.getVideoLowPowerCheckPref() ) {
@@ -6433,46 +6372,44 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
              * can try recording more videos after that if the want, but this reduces the risk that really long videos are entirely
              * lost.
              */
-            class BatteryCheckVideoTimerTask extends TimerTask {
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "BatteryCheckVideoTimerTask");
-
-                    // only check periodically - unclear if checking is costly in any way
-                    // note that it's fine to call registerReceiver repeatedly - we pass a null receiver, so this is fine as a "one shot" use
-                    Intent batteryStatus = getContext().registerReceiver(null, battery_ifilter);
-                    int battery_level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-                    int battery_scale = batteryStatus.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
-                    double battery_frac = battery_level/(double)battery_scale;
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "batteryCheckVideoTimerTask: battery level at: " + battery_frac);
-
-                    if( battery_frac <= 0.03 ) {
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "batteryCheckVideoTimerTask: battery at critical level, switching off video");
-                        Activity activity = (Activity)Preview.this.getContext();
-                        activity.runOnUiThread(new Runnable() {
-                            public void run() {
-                                // we run on main thread to avoid problem of camera closing at the same time
-                                // but still need to check that the camera hasn't closed or the task halted, since TimerTask.run() started
-                                if( camera_controller != null && batteryCheckVideoTimerTask != null ) {
-                                    stopVideo(false);
-                                    String toast = getContext().getResources().getString(R.string.video_power_critical);
-                                    showToast(null, toast); // show the toast afterwards, as we're hogging the UI thread here, and media recorder takes time to stop
-                                }
-                                else {
-                                    if( MyDebug.LOG )
-                                        Log.d(TAG, "batteryCheckVideoTimerTask: don't stop video, as already cancelled");
-                                }
-                            }
-                        });
-                    }
-                }
-            }
             final long battery_check_interval_ms = 60 * 1000;
             // Since we only first check after battery_check_interval_ms, this means users will get some video recorded even if the battery is already too low.
             // But this is fine, as typically short videos won't be corrupted if the device shuts off, and good to allow users to try to record a bit more if they want.
-            batteryCheckVideoTimer.schedule(batteryCheckVideoTimerTask = new BatteryCheckVideoTimerTask(), battery_check_interval_ms, battery_check_interval_ms);
+            if( batteryCheckVideoJob != null ) {
+                AppCoroutines.cancel(batteryCheckVideoJob);
+                batteryCheckVideoJob = null;
+            }
+            batteryCheckVideoJob = AppCoroutines.launchIOPeriodic(battery_check_interval_ms, battery_check_interval_ms, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "BatteryCheckVideoTimerTask");
+
+                // only check periodically - unclear if checking is costly in any way
+                // note that it's fine to call registerReceiver repeatedly - we pass a null receiver, so this is fine as a "one shot" use
+                Intent batteryStatus = getContext().registerReceiver(null, battery_ifilter);
+                int battery_level = batteryStatus.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                int battery_scale = batteryStatus.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+                double battery_frac = battery_level/(double)battery_scale;
+                if( MyDebug.LOG )
+                    Log.d(TAG, "batteryCheckVideoTimerTask: battery level at: " + battery_frac);
+
+                if( battery_frac <= 0.03 ) {
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "batteryCheckVideoTimerTask: battery at critical level, switching off video");
+                    AppCoroutines.launchMain(() -> {
+                        // we run on main thread to avoid problem of camera closing at the same time
+                        // but still need to check that the camera hasn't closed or the task halted
+                        if( camera_controller != null && batteryCheckVideoJob != null ) {
+                            stopVideo(false);
+                            String toast = getContext().getResources().getString(R.string.video_power_critical);
+                            showToast(null, toast); // show the toast afterwards, as we're hogging the UI thread here, and media recorder takes time to stop
+                        }
+                        else {
+                            if( MyDebug.LOG )
+                                Log.d(TAG, "batteryCheckVideoTimerTask: don't stop video, as already cancelled");
+                        }
+                    });
+                }
+            });
         }
     }
 
@@ -6640,8 +6577,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                         if( MyDebug.LOG )
                             Log.d(TAG, "autofocus complete: " + success);
                         ensureFlashCorrect(); // need to call this in case user takes picture before startup focus completes!
-                        prepareAutoFocusPhoto();
-                        takePhotoWhenFocused(continuous_fast_burst);
+                        prepareAutoFocusPhoto(() -> takePhotoWhenFocused(continuous_fast_burst));
                     }
                 };
                 if( MyDebug.LOG )
@@ -6662,22 +6598,25 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
      *  i.e., on verge of flash firing.
      *  Seems to be fixed if we have a short delay...
      */
-    private void prepareAutoFocusPhoto() {
+    private void prepareAutoFocusPhoto(final Runnable continuation) {
         if( MyDebug.LOG )
             Log.d(TAG, "prepareAutoFocusPhoto");
+        boolean delay = false;
         if( using_android_l ) {
             String flash_value = camera_controller.getFlashValue();
             // getFlashValue() may return "" if flash not supported!
             if( !flash_value.isEmpty() && ( flash_value.equals("flash_auto") || flash_value.equals("flash_red_eye") ) ) {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "wait for a bit...");
-                try {
-                    Thread.sleep(100);
-                }
-                catch(InterruptedException e) {
-                    MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
-                }
+                delay = true;
             }
+        }
+        if( delay ) {
+            if( MyDebug.LOG )
+                Log.d(TAG, "wait for a bit...");
+            // wait without blocking the calling thread
+            AppCoroutines.launchMainDelayed(100, continuation);
+        }
+        else {
+            continuation.run();
         }
     }
 
@@ -6975,15 +6914,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     if( MyDebug.LOG )
                         Log.d(TAG, "takeRemainingRepeatPhotos: still processing...");
                     // wait a bit then check again
-                    final Handler handler = new Handler();
-                    handler.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            if( MyDebug.LOG )
-                                Log.d(TAG, "takeRemainingRepeatPhotos: check again from post delayed runnable");
-                            takeRemainingRepeatPhotos();
-                        }
-                    }, 500);
+                    AppCoroutines.launchMainDelayed(500, () -> {
+                        if( MyDebug.LOG )
+                            Log.d(TAG, "takeRemainingRepeatPhotos: check again from post delayed runnable");
+                        takeRemainingRepeatPhotos();
+                    });
                     return;
                 }
 
@@ -7113,11 +7048,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
     private void removePendingContinuousFocusReset() {
         if( MyDebug.LOG )
             Log.d(TAG, "removePendingContinuousFocusReset");
-        if( reset_continuous_focus_runnable != null ) {
+        if( reset_continuous_focus_job != null ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "remove pending reset_continuous_focus_runnable");
-            reset_continuous_focus_handler.removeCallbacks(reset_continuous_focus_runnable);
-            reset_continuous_focus_runnable = null;
+            AppCoroutines.cancel(reset_continuous_focus_job);
+            reset_continuous_focus_job = null;
         }
     }
 
@@ -7187,16 +7122,12 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             if( MyDebug.LOG )
                 Log.d(TAG, "current_ui_focus_value: " + current_ui_focus_value);
             if( current_ui_focus_value != null && !camera_controller.getFocusValue().equals(current_ui_focus_value) && camera_controller.getFocusValue().equals("focus_mode_auto") ) {
-                reset_continuous_focus_runnable = new Runnable() {
-                    @Override
-                    public void run() {
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "reset_continuous_focus_runnable running...");
-                        reset_continuous_focus_runnable = null;
-                        continuousFocusReset();
-                    }
-                };
-                reset_continuous_focus_handler.postDelayed(reset_continuous_focus_runnable, 3000);
+                reset_continuous_focus_job = AppCoroutines.launchMainDelayed(3000, () -> {
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "reset_continuous_focus_runnable running...");
+                    reset_continuous_focus_job = null;
+                    continuousFocusReset();
+                });
             }
         }
         ensureFlashCorrect();
@@ -7217,8 +7148,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( local_take_photo_after_autofocus ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "take_photo_after_autofocus is set");
-            prepareAutoFocusPhoto();
-            takePhotoWhenFocused(false);
+            prepareAutoFocusPhoto(() -> takePhotoWhenFocused(false));
         }
         if( MyDebug.LOG )
             Log.d(TAG, "autoFocusCompleted exit");
@@ -8141,11 +8071,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             // we won't be able to open the camera, so need to open camera when it's closed
             if( MyDebug.LOG )
                 Log.d(TAG, "camera still closing");
-            if( close_camera_task != null ) { // just to be safe
-                close_camera_task.reopen = true;
+            if( close_camera_job != null ) { // just to be safe
+                close_camera_reopen = true;
             }
             else {
-                Log.e(TAG, "onResume: state is CAMERAOPENSTATE_CLOSING, but close_camera_task is null");
+                Log.e(TAG, "onResume: state is CAMERAOPENSTATE_CLOSING, but close_camera_job is null");
             }
         }
         else {
@@ -8178,11 +8108,12 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( camera_open_state == CameraOpenState.CAMERAOPENSTATE_OPENING ) {
             if( MyDebug.LOG )
                 Log.d(TAG, "cancel open_camera_task");
-            if( open_camera_task != null ) { // just to be safe
-                this.open_camera_task.cancel(true);
+            if( open_camera_job != null ) { // just to be safe
+                // the background open can't be interrupted, but mark it as cancelled so the result is released when it completes
+                open_camera_cancelled = true;
             }
             else {
-                Log.e(TAG, "onPause: state is CAMERAOPENSTATE_OPENING, but open_camera_task is null");
+                Log.e(TAG, "onPause: state is CAMERAOPENSTATE_OPENING, but open_camera_job is null");
             }
         }
         //final boolean use_background_thread = false;
@@ -8200,12 +8131,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 
         if( refreshPreviewBitmapTaskIsRunning() ) {
             // if we're being destroyed, better to wait until completion rather than just cancelling
-            try {
-                refreshPreviewBitmapTask.get(); // forces thread to complete
-            }
-            catch(ExecutionException | InterruptedException e) {
-                MyDebug.logStackTrace(TAG, "exception while waiting for background_task to finish", e);
-            }
+            refreshPreviewBitmapTask.join(); // forces task to complete
         }
         freePreviewBitmap(); // in case onDestroy() called directly without onPause()
 
@@ -8214,13 +8140,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             if( MyDebug.LOG ) {
                 Log.d(TAG, "wait for close_camera_task");
             }
-            if( close_camera_task != null ) { // just to be safe
+            if( close_camera_job != null ) { // just to be safe
                 long time_s = System.currentTimeMillis();
-                try {
-                    close_camera_task.get(3000, TimeUnit.MILLISECONDS); // set timeout to avoid ANR (camera resource should be freed by the OS when destroyed anyway)
-                }
-                catch(ExecutionException | InterruptedException | TimeoutException e) {
-                    MyDebug.logStackTrace(TAG, "exception while waiting for close_camera_task to finish", e);
+                boolean finished = AppCoroutines.joinBlocking(close_camera_job, 3000); // set timeout to avoid ANR (camera resource should be freed by the OS when destroyed anyway)
+                if( !finished ) {
+                    Log.e(TAG, "timeout while waiting for close_camera_job to finish");
                 }
                 if( MyDebug.LOG ) {
                     Log.d(TAG, "done waiting for close_camera_task");
@@ -8228,7 +8152,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 }
             }
             else {
-                Log.e(TAG, "onResume: state is CAMERAOPENSTATE_CLOSING, but close_camera_task is null");
+                Log.e(TAG, "onResume: state is CAMERAOPENSTATE_CLOSING, but close_camera_job is null");
             }
         }
     }
@@ -8245,7 +8169,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             Log.d(TAG, "onSaveInstanceState");
     }
 
-    private final Handler fake_toast_handler = new Handler();
+    private volatile Job fake_toast_job;
     private TextView active_fake_toast = null;
 
     public void clearActiveFakeToast() {
@@ -8259,7 +8183,10 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( !called_from_handler ) {
             // important to remove the callback, otherwise when it runs, it may end up deleting a
             // new fake toast that is created after this method call, but before the callback runs
-            fake_toast_handler.removeCallbacksAndMessages(null);
+            if( fake_toast_job != null ) {
+                AppCoroutines.cancel(fake_toast_job);
+                fake_toast_job = null;
+            }
         }
         // run on UI thread, to avoid threading issues
         final Activity activity = (Activity)this.getContext();
@@ -8411,19 +8338,20 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                         rootLayout.addView(active_fake_toast);
                     }
 
-                    // in theory the fake_toast_handler should only have a callback on it if re-using an existing fake toast,
-                    // but we remove callbacks always just in case
-                    fake_toast_handler.removeCallbacksAndMessages(null);
+                    // in theory the fake_toast_job should only be set if re-using an existing fake toast,
+                    // but we cancel any previous job always just in case
+                    if( fake_toast_job != null ) {
+                        AppCoroutines.cancel(fake_toast_job);
+                        fake_toast_job = null;
+                    }
 
                     if( !dont_clear ) {
-                        fake_toast_handler.postDelayed(new Runnable() {
-                            @Override
-                            public void run() {
-                                if( MyDebug.LOG )
-                                    Log.d(TAG, "destroy fake toast due to time expired");
-                                clearActiveFakeToast(true);
-                            }
-                        }, 2000); // supposedly matches Toast.LENGTH_SHORT
+                        fake_toast_job = AppCoroutines.launchMainDelayed(2000, () -> {
+                            fake_toast_job = null;
+                            if( MyDebug.LOG )
+                                Log.d(TAG, "destroy fake toast due to time expired");
+                            clearActiveFakeToast(true);
+                        }); // supposedly matches Toast.LENGTH_SHORT
                     }
 
                     return;
@@ -8580,9 +8508,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         else {
             if( MyDebug.LOG )
                 Log.d(TAG, "refreshPreviewBitmapTask still running, wait before running runnable");
-            final Handler handler = new Handler();
             final long delay = 500;
-            handler.postDelayed(new Runnable() {
+            class WaitForPreviewTask implements Runnable {
                 @Override
                 public void run() {
                     if( !refreshPreviewBitmapTaskIsRunning() ) {
@@ -8593,10 +8520,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     else {
                         if( MyDebug.LOG )
                             Log.d(TAG, "refreshPreviewBitmapTask still running, wait again before running runnable");
-                        handler.postDelayed(this, delay);
+                        AppCoroutines.launchMainDelayed(delay, this);
                     }
                 }
-            }, delay);
+            }
+            AppCoroutines.launchMainDelayed(delay, new WaitForPreviewTask());
         }
     }
 
@@ -8888,9 +8816,11 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         Bitmap preview_bitmap_full_copy;
     }
 
-    // use static class, and WeakReferences, to avoid memory leaks: https://stackoverflow.com/questions/44309241/warning-this-asynctask-class-should-be-static-or-leaks-might-occur/46166223
-    private static class RefreshPreviewBitmapTask extends AsyncTask<Void, Void, RefreshPreviewBitmapTaskResult> {
+    // use static class, and WeakReferences, to avoid memory leaks (the background work is a coroutine)
+    private static class RefreshPreviewBitmapTask {
         private static final String TAG = "RefreshPreviewBmTask";
+        private Job job;
+        private volatile boolean cancelled;
         private final WeakReference<Preview> previewReference;
         // we take references to the bitmaps, so the Preview class can set this to null even whilst the background thread is running
         private final WeakReference<Bitmap> preview_bitmapReference;
@@ -8914,8 +8844,33 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
             this.preview_bitmap_full_h = preview_bitmap_full_h;
         }
 
-        @Override
-        protected RefreshPreviewBitmapTaskResult doInBackground(Void... voids) {
+        void execute() {
+            job = AppCoroutines.launchIO(() -> {
+                final RefreshPreviewBitmapTaskResult result = doInBackground();
+                AppCoroutines.launchMain(() -> {
+                    if( cancelled ) {
+                        onCancelled(result);
+                    }
+                    else {
+                        onPostExecute(result);
+                    }
+                });
+            });
+        }
+
+        void cancel() {
+            // cooperative cancellation: the background work checks this flag between stages, and
+            // the main-thread callback clears the task reference once the background work returns
+            cancelled = true;
+        }
+
+        void join() {
+            AppCoroutines.joinBlocking(job);
+        }
+
+        protected RefreshPreviewBitmapTaskResult doInBackground() {
+            if( cancelled )
+                return null;
             long debug_time = 0;
             if( MyDebug.LOG ) {
                 Log.d(TAG, "doInBackground, async task: " + this);
@@ -8950,6 +8905,8 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                     if( MyDebug.LOG )
                         Log.d(TAG, "time after getBitmap: " + (System.currentTimeMillis() - debug_time));
                 }
+                if( cancelled )
+                    return null;
                 if( preview_bitmap_full_w != -1 && preview_bitmap_full_h != -1 && update_preshot ) {
                     // much faster to create a fresh preview_bitmap_full to read into, instead of copying it after
                     try {
@@ -8974,6 +8931,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 
                 if( MyDebug.LOG )
                     Log.d(TAG, "time after createFromBitmap: " + (System.currentTimeMillis() - debug_time));
+
+                if( cancelled )
+                    return null;
 
                 if( update_histogram && preview_bitmap != null ) {
                     if( MyDebug.LOG )
@@ -9017,6 +8977,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                         Log.d(TAG, "time after computeHistogram: " + (System.currentTimeMillis() - debug_time));
                     }
                 }
+
+                if( cancelled )
+                    return null;
 
                 if( preview.want_zebra_stripes && preview_bitmap != null && zebra_stripes_bitmap_buffer != null ) {
                     if( MyDebug.LOG )
@@ -9072,6 +9035,9 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 					*/
                 }
 
+                if( cancelled )
+                    return null;
+
                 if( preview.want_focus_peaking && preview_bitmap != null && focus_peaking_bitmap_buffer != null && focus_peaking_bitmap_buffer_temp != null ) {
                     if( MyDebug.LOG )
                         Log.d(TAG, "generate focus peaking bitmap");
@@ -9115,7 +9081,6 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
 
         /** The system calls this to perform work in the UI thread and delivers
          * the result from doInBackground() */
-        @Override
         protected void onPostExecute(RefreshPreviewBitmapTaskResult result) {
             if( MyDebug.LOG )
                 Log.d(TAG, "onPostExecute, async task: " + this);
@@ -9166,10 +9131,17 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
                 Log.d(TAG, "onPostExecute done, async task: " + this);
         }
 
-        @Override
-        protected void onCancelled() {
+        protected void onCancelled(RefreshPreviewBitmapTaskResult result) {
             if( MyDebug.LOG )
                 Log.d(TAG, "onCancelled, async task: " + this);
+            if( result != null ) {
+                if( result.new_zebra_stripes_bitmap != null )
+                    result.new_zebra_stripes_bitmap.recycle();
+                if( result.new_focus_peaking_bitmap != null )
+                    result.new_focus_peaking_bitmap.recycle();
+                if( result.preview_bitmap_full_copy != null )
+                    result.preview_bitmap_full_copy.recycle();
+            }
             Preview preview = previewReference.get();
             if( preview == null ) {
                 return;
@@ -9226,7 +9198,7 @@ public class Preview implements SurfaceHolder.Callback, TextureView.SurfaceTextu
         if( MyDebug.LOG )
             Log.d(TAG, "cancelRefreshPreviewBitmap");
         if( refreshPreviewBitmapTaskIsRunning() ) {
-            refreshPreviewBitmapTask.cancel(true);
+            refreshPreviewBitmapTask.cancel();
             // we don't set refreshPreviewBitmapTask to null - this will be done by the task itself when it completes;
             // and we want to know when the task is no longer running (e.g., for freePreviewBitmap()).
         }

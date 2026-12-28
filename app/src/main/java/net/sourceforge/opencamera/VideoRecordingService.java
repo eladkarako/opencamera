@@ -11,9 +11,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
-import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
 
@@ -181,7 +179,7 @@ public class VideoRecordingService extends Service {
         if( callback == null ) {
             return false;
         }
-        new Handler(Looper.getMainLooper()).post(callback::onStopRecordingRequested);
+        AppCoroutines.launchMain(callback::onStopRecordingRequested);
         return true;
     }
 

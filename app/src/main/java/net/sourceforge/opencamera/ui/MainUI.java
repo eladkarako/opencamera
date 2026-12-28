@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.ui;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyApplicationInterface;
 import net.sourceforge.opencamera.cameracontroller.CameraController;
 import net.sourceforge.opencamera.MainActivity;
@@ -18,7 +19,6 @@ import android.graphics.Point;
 import android.graphics.Rect;
 import android.media.AudioManager;
 import android.os.Build;
-import android.os.Handler;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
@@ -1255,16 +1255,12 @@ public class MainUI {
                 // Note, this seems to be unneeded due to the fix in DrawPreview for
                 // "getRotation() == 180.0f", but good to clear the cached values (e.g., in case we
                 // compute them during when the icons are being rotated).
-                final Handler handler = new Handler();
-                handler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "onOrientationChanged->postDelayed()");
+                AppCoroutines.launchMainDelayed(view_rotate_animation_duration+20, () -> {
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "onOrientationChanged->postDelayed()");
 
-                        main_activity.getApplicationInterface().getDrawPreview().updateSettings();
-                    }
-                }, view_rotate_animation_duration+20);
+                    main_activity.getApplicationInterface().getDrawPreview().updateSettings();
+                });
             }
         }
     }

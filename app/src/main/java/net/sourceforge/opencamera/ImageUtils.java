@@ -55,16 +55,16 @@ public class ImageUtils {
 
     /** Helper class for loadBitmaps().
      */
-    private static class LoadBitmapThread extends Thread {
+    private static class LoadBitmapThread implements Runnable {
         Bitmap bitmap;
         final BitmapFactory.Options options;
         final byte [] jpeg;
         LoadBitmapThread(BitmapFactory.Options options, byte [] jpeg) {
-            super("LoadBitmapThread");
             this.options = options;
             this.jpeg = jpeg;
         }
 
+        @Override
         public void run() {
             this.bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
         }
@@ -84,30 +84,23 @@ public class ImageUtils {
         options.inMutable = false; // later bitmaps don't need to be writable
         setBitmapOptionsSampleSize(options, inSampleSize);
         LoadBitmapThread [] threads = new LoadBitmapThread[jpeg_images.size()];
+        java.util.List<Runnable> tasks = new java.util.ArrayList<>();
         for(int i=0;i<jpeg_images.size();i++) {
             threads[i] = new LoadBitmapThread( (i==mutable_id || mutable_id==-2) ? mutable_options : options, jpeg_images.get(i) );
+            tasks.add(threads[i]);
         }
-        // start threads
         if( MyDebug.LOG )
-            Log.d(TAG, "start threads");
-        for(int i=0;i<jpeg_images.size();i++) {
-            threads[i].start();
-        }
-        // wait for threads to complete
+            Log.d(TAG, "start coroutine bitmap decodes");
         boolean ok = true;
-        if( MyDebug.LOG )
-            Log.d(TAG, "wait for threads to complete");
         try {
-            for(int i=0;i<jpeg_images.size();i++) {
-                threads[i].join();
-            }
+            net.sourceforge.opencamera.AppCoroutines.runParallelBlocking(tasks);
         }
-        catch(InterruptedException e) {
-            MyDebug.logStackTrace(TAG, "threads interrupted", e);
+        catch(RuntimeException e) {
+            MyDebug.logStackTrace(TAG, "bitmap decodes failed", e);
             ok = false;
         }
         if( MyDebug.LOG )
-            Log.d(TAG, "threads completed");
+            Log.d(TAG, "coroutine bitmap decodes completed");
 
         List<Bitmap> bitmaps = new ArrayList<>();
         for(int i=0;i<jpeg_images.size() && ok;i++) {

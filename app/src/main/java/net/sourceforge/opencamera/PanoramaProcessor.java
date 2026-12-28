@@ -851,7 +851,7 @@ public class PanoramaProcessor {
         }
     }
 
-    private static class ComputeDistancesBetweenMatchesThread extends Thread {
+    private static class ComputeDistancesBetweenMatchesThread implements Runnable {
         private final List<FeatureMatch> matches;
         private final int st_indx;
         private final int nd_indx;
@@ -861,7 +861,6 @@ public class PanoramaProcessor {
         private final int [] pixels1;
 
         ComputeDistancesBetweenMatchesThread(List<FeatureMatch> matches, int st_indx, int nd_indx, int feature_descriptor_radius, List<Bitmap> bitmaps, int [] pixels0, int [] pixels1) {
-            super("ComputeDistancesBetweenMatchesThread");
             this.matches = matches;
             this.st_indx = st_indx;
             this.nd_indx = nd_indx;
@@ -871,6 +870,7 @@ public class PanoramaProcessor {
             this.pixels1 = pixels1;
         }
 
+        @Override
         public void run() {
             computeDistancesBetweenMatches(matches, st_indx, nd_indx, feature_descriptor_radius, bitmaps, pixels0, pixels1);
         }
@@ -1166,26 +1166,15 @@ public class PanoramaProcessor {
                     threads[i] = new ComputeDistancesBetweenMatchesThread(matches, st_indx, nd_indx, feature_descriptor_radius, bitmaps, pixels0, pixels1);
                     st_indx = nd_indx;
                 }
-                // start threads
                 if( MyDebug.LOG )
-                    Log.d(TAG, "start threads");
+                    Log.d(TAG, "run match distance coroutines");
+                java.util.List<Runnable> tasks = new java.util.ArrayList<>(n_threads);
                 for(int i=0;i<n_threads;i++) {
-                    threads[i].start();
+                    tasks.add(threads[i]);
                 }
-                // wait for threads to complete
+                net.sourceforge.opencamera.AppCoroutines.runParallelBlocking(tasks);
                 if( MyDebug.LOG )
-                    Log.d(TAG, "wait for threads to complete");
-                try {
-                    for(int i=0;i<n_threads;i++) {
-                        threads[i].join();
-                    }
-                }
-                catch(InterruptedException e) {
-                    MyDebug.logStackTrace(TAG, "ComputeDistancesBetweenMatchesThread threads interrupted", e);
-                    Thread.currentThread().interrupt();
-                }
-                if( MyDebug.LOG )
-                    Log.d(TAG, "threads completed");
+                    Log.d(TAG, "match distance coroutines completed");
             }
             else {
                 int st_indx = 0, nd_indx = matches.size();

@@ -19,8 +19,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
+
+import kotlinx.coroutines.CompletableDeferred;
+import kotlinx.coroutines.Job;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
@@ -45,7 +46,7 @@ import org.xmlpull.v1.XmlSerializer;
 
 /** Handles the saving (and any required processing) of photos.
  */
-public class ImageSaver extends Thread {
+public class ImageSaver {
     private static final String TAG = "ImageSaver";
 
     static final String hdr_suffix = "_HDR";
@@ -72,7 +73,9 @@ public class ImageSaver extends Thread {
     private int n_images_to_save = 0;
     private int n_real_images_to_save = 0;
     private final int queue_capacity;
-    private final BlockingQueue<Request> queue;
+    private final AppCoroutines.CoroutineQueue<Request> queue;
+    private Job saver_job;
+    private CompletableDeferred<Boolean> done_signal;
     private final static int queue_cost_jpeg_c = 1; // also covers WEBP
     private final static int queue_cost_dng_c = 6;
     //private final static int queue_cost_dng_c = 1;
@@ -290,14 +293,13 @@ public class ImageSaver extends Thread {
     }
 
     ImageSaver(MainActivity main_activity) {
-        super("ImageSaver");
         if( MyDebug.LOG )
             Log.d(TAG, "ImageSaver");
         this.main_activity = main_activity;
 
         ActivityManager activityManager = (ActivityManager) main_activity.getSystemService(Activity.ACTIVITY_SERVICE);
         this.queue_capacity = computeQueueSize(activityManager.getLargeMemoryClass());
-        this.queue = new ArrayBlockingQueue<>(queue_capacity); // since we remove from the queue and then process in the saver thread, in practice the number of background photos - including the one being processed - is one more than the length of this queue
+        this.queue = new AppCoroutines.CoroutineQueue<>(queue_capacity); // since we remove from the queue and then process in the saver coroutine, in practice the number of background photos - including the one being processed - is one more than the length of this queue
 
         this.hdrProcessor = new HDRProcessor(main_activity, main_activity.is_test);
         this.panoramaProcessor = new PanoramaProcessor(main_activity, hdrProcessor);
@@ -521,94 +523,96 @@ public class ImageSaver extends Thread {
         }
     }
 
-    @Override
-    public void run() {
-        if( MyDebug.LOG )
-            Log.d(TAG, "starting ImageSaver thread...");
-        while( true ) {
-            try {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "ImageSaver thread reading from queue, size: " + queue.size());
-                Request request = queue.take(); // if empty, take() blocks until non-empty
-                // Only decrement n_images_to_save after we've actually saved the image! Otherwise waitUntilDone() will return
-                // even though we still have a last image to be saved.
-                if( MyDebug.LOG )
-                    Log.d(TAG, "ImageSaver thread found new request from queue, size is now: " + queue.size());
-                boolean success;
-                boolean on_destroy = false;
-                switch (request.type) {
-                    case RAW:
-                        if (MyDebug.LOG)
-                            Log.d(TAG, "request is raw");
-                        success = saveImageNowRaw(request);
-                        break;
-                    case JPEG:
-                        if (MyDebug.LOG)
-                            Log.d(TAG, "request is jpeg");
-                        success = saveImageNow(request);
-                        break;
-                    case DUMMY:
-                        if (MyDebug.LOG)
-                            Log.d(TAG, "request is dummy");
-                        success = true;
-                        break;
-                    case ON_DESTROY:
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "request is on_destroy");
-                        success = true;
-                        on_destroy = true;
-                        break;
-                    default:
-                        if (MyDebug.LOG)
-                            Log.e(TAG, "request is unknown type!");
-                        success = false;
-                        break;
+    /** Starts the background saver coroutine (replaces the old worker Thread.start()). */
+    public void start() {
+        if( saver_job == null ) {
+            if( MyDebug.LOG )
+                Log.d(TAG, "starting ImageSaver coroutine...");
+            saver_job = AppCoroutines.launchSerialConsumer(queue, new AppCoroutines.QueueProcessor<Request>() {
+                @Override
+                public boolean process(Request request) {
+                    return processRequest(request);
                 }
-                if( test_slow_saving ) {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "test_slow_saving");
-                    // ignore warning about "Call to Thread.sleep in a loop", this is only activated in test code
-                    //noinspection BusyWait
-                    Thread.sleep(2000);
-                }
-                if( MyDebug.LOG ) {
-                    if( success )
-                        Log.d(TAG, "ImageSaver thread successfully saved image");
-                    else
-                        Log.e(TAG, "ImageSaver thread failed to save image");
-                }
-                synchronized( this ) {
-                    n_images_to_save--;
-                    if( request.type != Request.Type.DUMMY && request.type != Request.Type.ON_DESTROY )
-                        n_real_images_to_save--;
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "ImageSaver thread processed new request from queue, images to save is now: " + n_images_to_save);
-                    if( MyDebug.LOG && n_images_to_save < 0 ) {
-                        Log.e(TAG, "images to save has become negative");
-                        throw new RuntimeException();
-                    }
-                    else if( MyDebug.LOG && n_real_images_to_save < 0 ) {
-                        Log.e(TAG, "real images to save has become negative");
-                        throw new RuntimeException();
-                    }
-                    notifyAll();
-
-                    main_activity.runOnUiThread(new Runnable() {
-                        public void run() {
-                            main_activity.imageQueueChanged();
-                        }
-                    });
-                }
-                if( on_destroy ) {
-                    break;
-                }
-            }
-            catch(InterruptedException e) {
-                MyDebug.logStackTrace(TAG, "interrupted while trying to read from ImageSaver queue", e);
-            }
+            });
         }
+    }
+
+    /** Processes one queued request on the serial IO coroutine. Returns false to stop consuming. */
+    private boolean processRequest(Request request) {
         if( MyDebug.LOG )
-            Log.d(TAG, "stopping ImageSaver thread...");
+            Log.d(TAG, "ImageSaver coroutine found new request from queue, size is now: " + queue.getSize());
+        boolean success;
+        boolean on_destroy = false;
+        switch (request.type) {
+            case RAW:
+                if (MyDebug.LOG)
+                    Log.d(TAG, "request is raw");
+                success = saveImageNowRaw(request);
+                break;
+            case JPEG:
+                if (MyDebug.LOG)
+                    Log.d(TAG, "request is jpeg");
+                success = saveImageNow(request);
+                break;
+            case DUMMY:
+                if (MyDebug.LOG)
+                    Log.d(TAG, "request is dummy");
+                success = true;
+                break;
+            case ON_DESTROY:
+                if( MyDebug.LOG )
+                    Log.d(TAG, "request is on_destroy");
+                success = true;
+                on_destroy = true;
+                break;
+            default:
+                if (MyDebug.LOG)
+                    Log.e(TAG, "request is unknown type!");
+                success = false;
+                break;
+        }
+        if( test_slow_saving ) {
+            if( MyDebug.LOG )
+                Log.d(TAG, "test_slow_saving");
+            AppCoroutines.delayBlocking(2000);
+        }
+        if( MyDebug.LOG ) {
+            if( success )
+                Log.d(TAG, "ImageSaver coroutine successfully saved image");
+            else
+                Log.e(TAG, "ImageSaver coroutine failed to save image");
+        }
+        synchronized( this ) {
+            n_images_to_save--;
+            if( request.type != Request.Type.DUMMY && request.type != Request.Type.ON_DESTROY )
+                n_real_images_to_save--;
+            if( MyDebug.LOG )
+                Log.d(TAG, "ImageSaver coroutine processed new request from queue, images to save is now: " + n_images_to_save);
+            if( MyDebug.LOG && n_images_to_save < 0 ) {
+                Log.e(TAG, "images to save has become negative");
+                throw new RuntimeException();
+            }
+            else if( MyDebug.LOG && n_real_images_to_save < 0 ) {
+                Log.e(TAG, "real images to save has become negative");
+                throw new RuntimeException();
+            }
+            if( n_images_to_save == 0 && done_signal != null ) {
+                AppCoroutines.completeSignal(done_signal);
+                done_signal = null;
+            }
+
+            AppCoroutines.launchMain(new Runnable() {
+                public void run() {
+                    main_activity.imageQueueChanged();
+                }
+            });
+        }
+        if( on_destroy ) {
+            saver_job = null;
+            if( MyDebug.LOG )
+                Log.d(TAG, "stopping ImageSaver coroutine...");
+        }
+        return !on_destroy;
     }
 
     /** Saves a photo.
@@ -945,44 +949,35 @@ public class ImageSaver extends Thread {
             Log.e(TAG, "application is destroyed, image lost!");
             return;
         }
-        // this should not be synchronized on "this": BlockingQueue is thread safe, and if it's blocking in queue.put(), we'll hang because
-        // the saver queue will need to synchronize on "this" in order to notifyAll() the main thread
-        boolean done = false;
-        while( !done ) {
-            try {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "ImageSaver thread adding to queue, size: " + queue.size());
-                synchronized( this ) {
-                    // see above for why we don't synchronize the queue.put call
-                    // but we synchronize modification to avoid risk of problems related to compiler optimisation (local caching or reordering)
-                    // also see FindBugs warning due to inconsistent synchronisation
-                    n_images_to_save++; // increment before adding to the queue, just to make sure the main thread doesn't think we're all done
-                    if( request.type != Request.Type.DUMMY && request.type != Request.Type.ON_DESTROY )
-                        n_real_images_to_save++;
-
-                    main_activity.runOnUiThread(new Runnable() {
-                        public void run() {
-                            main_activity.imageQueueChanged();
-                        }
-                    });
-                }
-                if( queue.size() + 1 > queue_capacity ) {
-                    Log.e(TAG, "ImageSaver thread is going to block, queue already full: " + queue.size());
-                    test_queue_blocked = true;
-                    //throw new RuntimeException(); // test
-                }
-                queue.put(request); // if queue is full, put() blocks until it isn't full
-                if( MyDebug.LOG ) {
-                    synchronized( this ) { // keep FindBugs happy
-                        Log.d(TAG, "ImageSaver thread added to queue, size is now: " + queue.size());
-                        Log.d(TAG, "images still to save is now: " + n_images_to_save);
-                        Log.d(TAG, "real images still to save is now: " + n_real_images_to_save);
-                    }
-                }
-                done = true;
+        // Don't hold the "this" lock while sending: the saver coroutine needs that lock
+        // to decrement the counters and signal waiters.
+        if( MyDebug.LOG )
+            Log.d(TAG, "ImageSaver adding to queue, size: " + queue.getSize());
+        synchronized( this ) {
+            if( n_images_to_save == 0 ) {
+                done_signal = AppCoroutines.newSignal();
             }
-            catch(InterruptedException e) {
-                MyDebug.logStackTrace(TAG, "interrupted while trying to add to ImageSaver queue", e);
+            n_images_to_save++; // increment before adding to the queue, just to make sure the main thread doesn't think we're all done
+            if( request.type != Request.Type.DUMMY && request.type != Request.Type.ON_DESTROY )
+                n_real_images_to_save++;
+
+            AppCoroutines.launchMain(new Runnable() {
+                public void run() {
+                    main_activity.imageQueueChanged();
+                }
+            });
+        }
+        if( queue.getSize() + 1 > queue_capacity ) {
+            Log.e(TAG, "ImageSaver is going to block, queue already full: " + queue.getSize());
+            test_queue_blocked = true;
+            //throw new RuntimeException(); // test
+        }
+        queue.sendBlocking(request); // if queue is full, sendBlocking() blocks until it isn't full
+        if( MyDebug.LOG ) {
+            synchronized( this ) { // keep FindBugs happy
+                Log.d(TAG, "ImageSaver added to queue, size is now: " + queue.getSize());
+                Log.d(TAG, "images still to save is now: " + n_images_to_save);
+                Log.d(TAG, "real images still to save is now: " + n_real_images_to_save);
             }
         }
         if( cost > 0 ) {
@@ -1031,25 +1026,24 @@ public class ImageSaver extends Thread {
     void waitUntilDone() {
         if( MyDebug.LOG )
             Log.d(TAG, "waitUntilDone");
-        synchronized( this ) {
-            if( MyDebug.LOG ) {
-                Log.d(TAG, "waitUntilDone: queue is size " + queue.size());
-                Log.d(TAG, "waitUntilDone: images still to save " + n_images_to_save);
-            }
-            while( n_images_to_save > 0 ) {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "wait until done...");
-                try {
-                    wait();
-                }
-                catch(InterruptedException e) {
-                    MyDebug.logStackTrace(TAG, "interrupted while waiting for ImageSaver queue to be empty", e);
-                }
+        while( true ) {
+            CompletableDeferred<Boolean> signal;
+            synchronized( this ) {
                 if( MyDebug.LOG ) {
-                    Log.d(TAG, "waitUntilDone: queue is size " + queue.size());
+                    Log.d(TAG, "waitUntilDone: queue is size " + queue.getSize());
                     Log.d(TAG, "waitUntilDone: images still to save " + n_images_to_save);
                 }
+                if( n_images_to_save == 0 ) {
+                    break;
+                }
+                if( done_signal == null ) {
+                    done_signal = AppCoroutines.newSignal();
+                }
+                signal = done_signal;
             }
+            if( MyDebug.LOG )
+                Log.d(TAG, "wait until done...");
+            AppCoroutines.awaitSignalBlocking(signal);
         }
         if( MyDebug.LOG )
             Log.d(TAG, "waitUntilDone: images all saved");

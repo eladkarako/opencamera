@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.preview.camerasurface;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyDebug;
 import net.sourceforge.opencamera.cameracontroller.CameraController;
 import net.sourceforge.opencamera.cameracontroller.CameraControllerException;
@@ -10,13 +11,14 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.media.MediaRecorder;
-import android.os.Handler;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.SurfaceView;
 import android.view.View;
 
 import androidx.annotation.NonNull;
+
+import kotlinx.coroutines.Job;
 
 /** Provides support for the surface used for the preview, using a SurfaceView.
  */
@@ -25,7 +27,7 @@ public class MySurfaceView extends SurfaceView implements CameraSurface {
 
     private final Preview preview;
     private final int [] measure_spec = new int[2];
-    private final Handler handler = new Handler();
+    private Job tickJob;
     private final Runnable tick;
 
     public
@@ -48,7 +50,6 @@ public class MySurfaceView extends SurfaceView implements CameraSurface {
 					Log.d(TAG, "invalidate()");*/
                 preview.test_ticker_called = true;
                 invalidate();
-                handler.postDelayed(this, preview.getFrameRate());
             }
         };
     }
@@ -105,13 +106,15 @@ public class MySurfaceView extends SurfaceView implements CameraSurface {
     public void onPause() {
         if( MyDebug.LOG )
             Log.d(TAG, "onPause()");
-        handler.removeCallbacks(tick);
+        AppCoroutines.cancel(tickJob);
+        tickJob = null;
     }
 
     @Override
     public void onResume() {
         if( MyDebug.LOG )
             Log.d(TAG, "onResume()");
-        tick.run();
+        AppCoroutines.cancel(tickJob);
+        tickJob = AppCoroutines.launchMainPeriodic(0, preview.getFrameRate(), tick);
     }
 }

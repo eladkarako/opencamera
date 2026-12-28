@@ -7,7 +7,7 @@ change - allowing `OpenCamera` to work when screen is OFF, as well as in backgro
 
 <hr/>
 
-minimal changes - explained:
+first change - explained (`202612280726__test_app-debug.apk`)
 
 New foreground service:  
 - `VideoRecordingService.java`
@@ -53,3 +53,36 @@ On Android 13+, if the user hasn't granted it, background recording still works,
 but the ongoing notification (and its Stop button) won't appear in the notification drawer.
 
 
+<hr/>
+
+second change `202612280828__test_app-debug.apk`,  
+on top of the change above (allowing the app to work when screen is OFF and in background),  
+modernise most of the threading to Kotlin coroutines,  
+as well as introducing new multi-threading, and moving as much work out of the main thread.  
+
+Coroutine infrastructure:  
+
+- Added `kotlinx-coroutines-android` and created `AppCoroutines.kt` with main/IO/default scopes  
+plus helpers for delayed/periodic jobs, blocking joins/delays, parallel work,  
+completion signals, and serial coroutine queues.  
+
+Replaced all (most, see below) app-level concurrency primitives (`AsyncTask`, `Timer`/`TimerTask`, raw `Thread`, `ExecutorService`/`Future`, Handler/Looper timers, `Thread.sleep`, and `wait`/`notify`) from app logic with coroutines: 
+- `Preview`, `CameraController2`, `CameraController1`.
+- `MainActivity`, `MyApplicationInterface`, `ImageSaver`, `MainUI`, `PopupView`, `DrawPreview`.
+- `CanvasView`, `MySurfaceView`, `SoundPoolManager`.
+- `ExifHandler`, `ImageUtils`, `JavaImageProcessing`, `PanoramaProcessor`.
+- `AudioListener`, `BluetoothLeService`, `DeviceScanner`, `BluetoothRemoteControl`
+- `VideoRecordingService`
+- Parallel CPU/IO work now uses `AppCoroutines.runParallelBlocking` / async-style dispatch, and serialized work (e.g. `ImageSaver`, subtitle writing) uses the coroutine queue/periodic helpers.
+- Blocking waits in `CameraController2` open-camera and capture-session startup were converted to `CompletableDeferred` signals with coroutine-delayed timeouts.
+
+some of the original handlers were keps for now (I had a good reason): 
+- `CameraController2` keeps HandlerThread/Handler and a handler-backed Executor because `Camera2` requires both a Looper thread and an Executor - for callbacks/session configuration.
+- A few Handler/`postDelayed`/`Thread.sleep` references remain only inside commented-out debug test blocks.
+- `notificationManager.notify(...)` in `MainActivity` is an Android notification call, unrelated to `Object.notify`.
+
+the existing, and familiar behavior kept
+- newly added background video recording.
+- `VideoRecordingService`
+- foreground service/wake lock handling
+- and test hooks (`refreshPreviewBitmapTaskIsRunning()`, `ImageSaver` test flags and queue APIs, etc.) 

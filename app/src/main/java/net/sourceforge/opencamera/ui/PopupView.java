@@ -1,5 +1,6 @@
 package net.sourceforge.opencamera.ui;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MainActivity;
 import net.sourceforge.opencamera.MyApplicationInterface;
 import net.sourceforge.opencamera.MyDebug;
@@ -24,7 +25,6 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.hardware.camera2.CameraExtensionCharacteristics;
-import android.os.Handler;
 import android.preference.PreferenceManager;
 import android.util.Log;
 import android.util.TypedValue;
@@ -38,6 +38,8 @@ import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
+
+import kotlinx.coroutines.Job;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
@@ -432,7 +434,7 @@ public class PopupView extends LinearLayout {
                         Log.d(TAG, "picture_size_index: " + picture_size_index);
                 }
                 addArrayOptionsToPopup(picture_size_strings, getResources().getString(R.string.preference_resolution), false, false, picture_size_index, false, "PHOTO_RESOLUTIONS", new ArrayOptionsPopupListener() {
-                    final Handler handler = new Handler();
+                    private Job update_job;
                     final Runnable update_runnable = new Runnable() {
                         @Override
                         public void run() {
@@ -456,8 +458,8 @@ public class PopupView extends LinearLayout {
                         // need a longer time for extension modes, due to the need to camera reopening (which will cause the
                         // popup menu to close)
                         final long delay_time = main_activity.getApplicationInterface().isCameraExtensionPref() ? 800 : 400;
-                        handler.removeCallbacks(update_runnable);
-                        handler.postDelayed(update_runnable, delay_time);
+                        AppCoroutines.cancel(update_job);
+                        update_job = AppCoroutines.launchMainDelayed(delay_time, update_runnable);
                     }
 
                     @Override
@@ -516,7 +518,7 @@ public class PopupView extends LinearLayout {
                     video_size_strings.add(quality_string);
                 }
                 addArrayOptionsToPopup(video_size_strings, getResources().getString(R.string.video_quality), false, false, video_size_index, false, "VIDEO_RESOLUTIONS", new ArrayOptionsPopupListener() {
-                    final Handler handler = new Handler();
+                    private Job update_job;
                     final Runnable update_runnable = new Runnable() {
                         @Override
                         public void run() {
@@ -537,8 +539,8 @@ public class PopupView extends LinearLayout {
 
                         // make it easier to scroll through the list of resolutions without a pause each time
                         final long delay_time = 400;
-                        handler.removeCallbacks(update_runnable);
-                        handler.postDelayed(update_runnable, delay_time);
+                        AppCoroutines.cancel(update_job);
+                        update_job = AppCoroutines.launchMainDelayed(delay_time, update_runnable);
                     }
 
                     @Override
@@ -817,7 +819,7 @@ public class PopupView extends LinearLayout {
                     addArrayOptionsToPopup(capture_rate_str, getResources().getString(R.string.preference_video_capture_rate), true, false, video_capture_rate_index, false, "VIDEOCAPTURERATE", new ArrayOptionsPopupListener() {
                         private int old_video_capture_rate_index = video_capture_rate_index;
 
-                        final Handler handler = new Handler();
+                        private Job update_job;
                         final Runnable update_runnable = new Runnable() {
                             @Override
                             public void run() {
@@ -865,8 +867,8 @@ public class PopupView extends LinearLayout {
                             if( keep_popup ) {
                                 // make it easier to scroll through the list of capture rates without a pause each time
                                 final long delay_time = 400;
-                                handler.removeCallbacks(update_runnable);
-                                handler.postDelayed(update_runnable, delay_time);
+                                AppCoroutines.cancel(update_job);
+                                update_job = AppCoroutines.launchMainDelayed(delay_time, update_runnable);
                             }
                             else {
                                 main_activity.updateForSettings(true, toast_message, keep_popup, false);

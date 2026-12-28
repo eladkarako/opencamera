@@ -1,7 +1,11 @@
 package net.sourceforge.opencamera.cameracontroller;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.HDRProcessor;
 import net.sourceforge.opencamera.MyDebug;
+
+import kotlinx.coroutines.CompletableDeferred;
+import kotlinx.coroutines.Job;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -213,12 +217,13 @@ public class CameraController2 extends CameraController {
     private boolean previewIsVideoMode; // whether currently recording video
     private AutoFocusCallback autofocus_cb;
     private long autofocus_time_ms = -1; // time we set autofocus_cb to non-null
+    private int autofocus_generation = 0; // incremented on each autoFocus()/cancelAutoFocus() to invalidate delayed continuations
     private static final long autofocus_timeout_c = 1000; // timeout for calling autofocus_cb (applies for both auto and continuous focus)
     private boolean capture_follows_autofocus_hint;
     private boolean ready_for_capture;
     private FaceDetectionListener face_detection_listener;
     private int last_faces_detected = -1;
-    private final Object open_camera_lock = new Object(); // lock to wait for camera to be opened from CameraDevice.StateCallback
+    private final Object open_camera_lock = new Object(); // lock to synchronize state with CameraDevice.StateCallback (waiting itself uses a coroutine signal)
     private final Object background_camera_lock = new Object(); // lock to synchronize between UI thread and the background "CameraBackground" thread/handler
 
     private ImageReader imageReader;
@@ -281,8 +286,11 @@ public class CameraController2 extends CameraController {
     private SurfaceTexture texture;
     private Surface surface_texture;
     private HandlerThread thread;
-    private Handler handler;
-    private Executor executor;
+    private volatile Handler handler;
+    private volatile Executor executor;
+    private volatile Job slow_burst_job;
+    private volatile Job continuous_burst_job;
+    private volatile Job post_capture_job;
     private Surface video_recorder_surface;
 
     private int preview_width;
@@ -577,50 +585,62 @@ public class CameraController2 extends CameraController {
         return value;
     }
 
-    /** Issues the next slow burst capture, on a post delayed on the handler.
+    /** Schedules a runnable on the camera handler thread after a delay using coroutine timers. */
+    private Job scheduleOnCameraHandler(long delay_ms, Runnable runnable) {
+        return AppCoroutines.launchMainDelayed(delay_ms, () -> {
+            Handler h = handler;
+            if( h != null ) {
+                h.post(runnable);
+            }
+        });
+    }
+
+    /** Issues the next slow burst capture, after a delay scheduled via coroutines.
      */
     private void postNextSlowBurst() {
+        postNextSlowBurst(500);
+    }
+
+    private void postNextSlowBurst(long delay_ms) {
         if( MyDebug.LOG )
             Log.d(TAG, "postNextSlowBurst");
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "take picture after delay for next slow burst");
-                if( hasCaptureSession() ) { // make sure camera wasn't released in the meantime
-                    // check for imageQueueWouldBlock needed for focus bracketing
-                    if( picture_cb.imageQueueWouldBlock(imageReaderRaw != null ? 1 : 0, 1) ) {
-                        if( MyDebug.LOG ) {
-                            Log.d(TAG, "...but wait for next bracket, as image queue would block");
-                        }
-                        handler.postDelayed(this, 100);
-                        //throw new RuntimeException(); // test
+        AppCoroutines.cancel(slow_burst_job);
+        slow_burst_job = scheduleOnCameraHandler(delay_ms, () -> {
+            if( MyDebug.LOG )
+                Log.d(TAG, "take picture after delay for next slow burst");
+            if( hasCaptureSession() ) { // make sure camera wasn't released in the meantime
+                // check for imageQueueWouldBlock needed for focus bracketing
+                if( picture_cb.imageQueueWouldBlock(imageReaderRaw != null ? 1 : 0, 1) ) {
+                    if( MyDebug.LOG ) {
+                        Log.d(TAG, "...but wait for next bracket, as image queue would block");
                     }
-                    else {
-                        if( burst_type == BurstType.BURSTTYPE_FOCUS ) {
-                            // For focus bracketing mode, we play the shutter sound per shot (so the user can tell when the sequence is complete).
-                            // From a user mode, the gap between shots in focus bracketing mode makes this more analogous to the auto-repeat mode
-                            // (at the Preview level), which makes the shutter sound per shot.
+                    postNextSlowBurst(100);
+                    //throw new RuntimeException(); // test
+                }
+                else {
+                    if( burst_type == BurstType.BURSTTYPE_FOCUS ) {
+                        // For focus bracketing mode, we play the shutter sound per shot (so the user can tell when the sequence is complete).
+                        // From a user mode, the gap between shots in focus bracketing mode makes this more analogous to the auto-repeat mode
+                        // (at the Preview level), which makes the shutter sound per shot.
 
-                            playSound(shutter_click_sound);
-                        }
-                        try {
-                            captureSession.capture(slow_burst_capture_requests.get(n_burst_taken), previewCaptureCallback, handler);
-                        }
-                        catch(CameraAccessException e) {
-                            MyDebug.logStackTrace(TAG, "failed to take next focus bracket", e);
-                            jpeg_todo = false;
-                            raw_todo = false;
-                            picture_cb = null;
-                            if( take_picture_error_cb != null ) {
-                                take_picture_error_cb.onError();
-                                take_picture_error_cb = null;
-                            }
+                        playSound(shutter_click_sound);
+                    }
+                    try {
+                        captureSession.capture(slow_burst_capture_requests.get(n_burst_taken), previewCaptureCallback, handler);
+                    }
+                    catch(CameraAccessException e) {
+                        MyDebug.logStackTrace(TAG, "failed to take next focus bracket", e);
+                        jpeg_todo = false;
+                        raw_todo = false;
+                        picture_cb = null;
+                        if( take_picture_error_cb != null ) {
+                            take_picture_error_cb.onError();
+                            take_picture_error_cb = null;
                         }
                     }
                 }
             }
-        }, 500);
+        });
     }
 
     private class OnImageAvailableListener implements ImageReader.OnImageAvailableListener {
@@ -1163,21 +1183,38 @@ public class CameraController2 extends CameraController {
             Log.d(TAG, "is_samsung_galaxy_f: " + is_samsung_galaxy_f);
         }
 
+        // HandlerThread/Handler are required by the Camera2 API to deliver camera callbacks in order on a Looper thread.
         thread = new HandlerThread("CameraBackground"); 
         thread.start(); 
         handler = new Handler(thread.getLooper());
+        // Camera2's asynchronous session APIs require an Executor; dispatch onto the same camera handler thread.
         executor = new Executor() {
             @Override
             public void execute(Runnable command) {
-                handler.post(command);
+                Handler h = handler;
+                if( h != null ) {
+                    h.post(command);
+                }
             }
         };
 
         final CameraManager manager = (CameraManager)context.getSystemService(Context.CAMERA_SERVICE);
+        final CompletableDeferred<Boolean> open_camera_signal = AppCoroutines.newSignal();
 
         class MyStateCallback extends CameraDevice.StateCallback {
-            boolean callback_done; // must synchronize on this and notifyAll when setting to true
+            boolean callback_done; // must synchronize on this and complete open_camera_signal when setting to true
             boolean first_callback = true; // Google Camera says we may get multiple callbacks, but only the first indicates the status of the camera opening operation
+
+            private void markCallbackDone() {
+                synchronized( open_camera_lock ) {
+                    callback_done = true;
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "callback done, about to notify");
+                    AppCoroutines.completeSignal(open_camera_signal);
+                    if( MyDebug.LOG )
+                        Log.d(TAG, "callback done, notify done");
+                }
+            }
             @Override
             public void onOpened(@NonNull CameraDevice cam) {
                 if( MyDebug.LOG )
@@ -1243,14 +1280,7 @@ public class CameraController2 extends CameraController {
 
                     if( MyDebug.LOG )
                         Log.d(TAG, "about to synchronize to say callback done");
-                    synchronized( open_camera_lock ) {
-                        callback_done = true;
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "callback done, about to notify");
-                        open_camera_lock.notifyAll();
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "callback done, notify done");
-                    }
+                    markCallbackDone();
                 }
             }
 
@@ -1280,14 +1310,7 @@ public class CameraController2 extends CameraController {
                         Log.d(TAG, "onDisconnected: camera is now closed");
                     if( MyDebug.LOG )
                         Log.d(TAG, "about to synchronize to say callback done");
-                    synchronized( open_camera_lock ) {
-                        callback_done = true;
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "callback done, about to notify");
-                        open_camera_lock.notifyAll();
-                        if( MyDebug.LOG )
-                            Log.d(TAG, "callback done, notify done");
-                    }
+                    markCallbackDone();
                 }
             }
 
@@ -1306,14 +1329,7 @@ public class CameraController2 extends CameraController {
                 CameraController2.this.onError(cam);
                 if( MyDebug.LOG )
                     Log.d(TAG, "about to synchronize to say callback done");
-                synchronized( open_camera_lock ) {
-                    callback_done = true;
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "callback done, about to notify");
-                    open_camera_lock.notifyAll();
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "callback done, notify done");
-                }
+                markCallbackDone();
             }
         }
         final MyStateCallback myStateCallback = new MyStateCallback();
@@ -1356,26 +1372,23 @@ public class CameraController2 extends CameraController {
         }
 
         // set up a timeout - sometimes if the camera has got in a state where it can't be opened until after a reboot, we'll never even get a myStateCallback callback called
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if( MyDebug.LOG )
-                    Log.d(TAG, "check if camera has opened in reasonable time: " + this);
-                synchronized( open_camera_lock ) {
-                    if( MyDebug.LOG ) {
-                        Log.d(TAG, "synchronized on open_camera_lock");
-                        Log.d(TAG, "callback_done: " + myStateCallback.callback_done);
-                    }
-                    if( !myStateCallback.callback_done ) {
-                        // n.b., as this is potentially serious error, we always log even if MyDebug.LOG is false
-                        Log.e(TAG, "timeout waiting for camera callback");
-                        myStateCallback.first_callback = true;
-                        myStateCallback.callback_done = true;
-                        open_camera_lock.notifyAll();
-                    }
+        final Job open_camera_timeout_job = scheduleOnCameraHandler(10000, () -> {
+            if( MyDebug.LOG )
+                Log.d(TAG, "check if camera has opened in reasonable time");
+            synchronized( open_camera_lock ) {
+                if( MyDebug.LOG ) {
+                    Log.d(TAG, "synchronized on open_camera_lock");
+                    Log.d(TAG, "callback_done: " + myStateCallback.callback_done);
+                }
+                if( !myStateCallback.callback_done ) {
+                    // n.b., as this is potentially serious error, we always log even if MyDebug.LOG is false
+                    Log.e(TAG, "timeout waiting for camera callback");
+                    myStateCallback.first_callback = true;
+                    myStateCallback.callback_done = true;
+                    AppCoroutines.completeSignal(open_camera_signal);
                 }
             }
-        }, 10000);
+        });
 
         if( MyDebug.LOG )
             Log.d(TAG, "wait until camera opened...");
@@ -1383,17 +1396,8 @@ public class CameraController2 extends CameraController {
         // whilst this blocks, this should be running on a background thread anyway (see Preview.openCamera()) - due to maintaining
         // compatibility with the way the old camera API works, it's easier to handle running on a background thread at a higher level,
         // rather than exiting here
-        synchronized( open_camera_lock ) {
-            while( !myStateCallback.callback_done ) {
-                try {
-                    // release the lock, and wait until myStateCallback calls notifyAll()
-                    open_camera_lock.wait();
-                }
-                catch(InterruptedException e) {
-                    MyDebug.logStackTrace(TAG, "interrupted while waiting until camera opened", e);
-                }
-            }
-        }
+        AppCoroutines.awaitSignalBlocking(open_camera_signal);
+        AppCoroutines.cancel(open_camera_timeout_job);
         if( camera == null ) {
             // n.b., as this is potentially serious error, we always log even if MyDebug.LOG is false
             Log.e(TAG, "camera failed to open");
@@ -1401,18 +1405,6 @@ public class CameraController2 extends CameraController {
         }
         if( MyDebug.LOG )
             Log.d(TAG, "camera now opened: " + camera);
-
-        /*{
-            // test error handling on background thread
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "test camera error");
-                    myStateCallback.onError(camera, CameraDevice.StateCallback.ERROR_CAMERA_DEVICE);
-                }
-            }, 5000);
-        }*/
 
         /*CameraCharacteristics characteristics = manager.getCameraCharacteristics(cameraIdSPhysical != null ? cameraIdSPhysical : cameraIdS);
         StreamConfigurationMap configs = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
@@ -1486,19 +1478,29 @@ public class CameraController2 extends CameraController {
             previewImageReader.close();
             previewImageReader = null;
         }*/
+        AppCoroutines.cancel(slow_burst_job);
+        slow_burst_job = null;
+        AppCoroutines.cancel(continuous_burst_job);
+        continuous_burst_job = null;
+        AppCoroutines.cancel(post_capture_job);
+        post_capture_job = null;
         if( thread != null ) {
             // should only close thread after closing the camera, otherwise we get messages "sending message to a Handler on a dead thread"
             // see https://sourceforge.net/p/opencamera/discussion/general/thread/32c2b01b/?limit=25
-            thread.quitSafely();
-            try {
-                thread.join();
-                thread = null;
-                handler = null;
-                executor = null;
-            }
-            catch(InterruptedException e) {
-                MyDebug.logStackTrace(TAG, "InterruptedException", e);
-            }
+            // The HandlerThread itself is required by the Camera2 API to deliver camera callbacks on a Looper thread.
+            final HandlerThread thread_to_stop = thread;
+            thread_to_stop.quitSafely();
+            AppCoroutines.runBlockingIO(() -> {
+                try {
+                    thread_to_stop.join();
+                }
+                catch(InterruptedException e) {
+                    MyDebug.logStackTrace(TAG, "InterruptedException", e);
+                }
+            });
+            thread = null;
+            handler = null;
+            executor = null;
         }
         if( MyDebug.LOG )
             Log.d(TAG, "release exit: " + this);
@@ -5246,27 +5248,19 @@ public class CameraController2 extends CameraController {
     private void launchCameraSession(boolean wait_until_started, CreateCaptureSessionFunction function, Runnable on_failed) throws CameraAccessException {
         if( wait_until_started ) {
             if( test_force_slow_preview_start ) {
-                try {
-                    Thread.sleep(test_force_slow_preview_start_ms); // test slow to start preview
-                }
-                catch(InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
+                AppCoroutines.delayBlocking(test_force_slow_preview_start_ms); // test slow to start preview
             }
             function.call();
         }
         else {
-            handler.post(new Runnable() {
+            Handler h = handler;
+            if( h != null ) {
+            h.post(new Runnable() {
                 @Override
                 public void run() {
                     try {
                         if( test_force_slow_preview_start ) {
-                            try {
-                                Thread.sleep(test_force_slow_preview_start_ms); // test slow to start preview
-                            }
-                            catch(InterruptedException e) {
-                                throw new RuntimeException(e);
-                            }
+                            AppCoroutines.delayBlocking(test_force_slow_preview_start_ms); // test slow to start preview
                         }
                         function.call();
                     }
@@ -5290,6 +5284,7 @@ public class CameraController2 extends CameraController {
                     }
                 }
             });
+            }
         }
     }
 
@@ -5407,8 +5402,8 @@ public class CameraController2 extends CameraController {
                     Log.d(TAG, "video_recorder_surface: " + video_recorder_surface);
             }
 
+            final CompletableDeferred<Boolean> session_signal = AppCoroutines.newSignal();
             class MyStateCallback extends CameraCaptureSession.StateCallback {
-                private boolean callback_done; // must synchronize on this and notifyAll when setting to true
 
                 private void onFailure() {
                     if( on_failed != null && !wait_until_started ) {
@@ -5427,20 +5422,12 @@ public class CameraController2 extends CameraController {
 
                 void onConfigured(@NonNull CameraCaptureSession session, @NonNull CameraExtensionSession eSession) {
                     boolean success = false; // whether we successfully started the preview
-                    /*try {
-                        Thread.sleep(6000); // test slow to start preview
-                        //Thread.sleep(25000); // test slow to start preview
-                    }
-                    catch(InterruptedException e) {
-                        throw new RuntimeException(e);
-                    }*/
                     synchronized( background_camera_lock ) {
                         if( camera == null ) {
                             if( MyDebug.LOG ) {
                                 Log.d(TAG, "camera is closed");
                             }
-                            callback_done = true;
-                            background_camera_lock.notifyAll();
+                            AppCoroutines.completeSignal(session_signal);
                             // don't call onFailure() - if camera has closed in the meantime, no need to report to user (e.g. this might be going to Settings
                             // whilst preview was starting)
                             return;
@@ -5448,8 +5435,7 @@ public class CameraController2 extends CameraController {
                         else if( app_is_paused ) {
                             if( MyDebug.LOG )
                                 Log.d(TAG, "app is pausing");
-                            callback_done = true;
-                            background_camera_lock.notifyAll();
+                            AppCoroutines.completeSignal(session_signal);
                             // don't call onFailure() - if app is pausing, no need to report to user
                             return;
                         }
@@ -5482,10 +5468,7 @@ public class CameraController2 extends CameraController {
                             extensionSession = null;
                         }
                     }
-                    synchronized( background_camera_lock ) {
-                        callback_done = true;
-                        background_camera_lock.notifyAll();
-                    }
+                    AppCoroutines.completeSignal(session_signal);
                     if( success && runnable != null && !wait_until_started ) {
                         // if not waiting, we run the runnable on UI thread now that preview is started
                         final Activity activity = (Activity)context;
@@ -5522,10 +5505,7 @@ public class CameraController2 extends CameraController {
                 }
 
                 void onConfigureFailed() {
-                    synchronized( background_camera_lock ) {
-                        callback_done = true;
-                        background_camera_lock.notifyAll();
-                    }
+                    AppCoroutines.completeSignal(session_signal);
                     onFailure();
                     // don't throw CameraControllerException here, as won't be caught - instead we throw CameraControllerException below (if wait_until_started==true),
                     // or via the on_failed callback (if wait_until_started==false)
@@ -5660,11 +5640,13 @@ public class CameraController2 extends CameraController {
                                     // don't throw exception as we don't want to show error toast, as it may be that another request to start preview is already active
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "camera is no longer open");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 else if( app_is_paused ) {
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "don't start session as app is pausing");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 /*if( true )
@@ -5691,11 +5673,13 @@ public class CameraController2 extends CameraController {
                                     // don't throw exception as we don't want to show error toast, as it may be that another request to start preview is already active
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "camera is no longer open");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 else if( app_is_paused ) {
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "don't start session as app is pausing");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 camera.createCaptureSession(sessionConfiguration);
@@ -5712,11 +5696,13 @@ public class CameraController2 extends CameraController {
                                     // don't throw exception as we don't want to show error toast, as it may be that another request to start preview is already active
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "camera is no longer open");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 else if( app_is_paused ) {
                                     if( MyDebug.LOG )
                                         Log.d(TAG, "don't start session as app is pausing");
+                                    AppCoroutines.completeSignal(session_signal);
                                     return;
                                 }
                                 camera.createConstrainedHighSpeedCaptureSession(surfaces,
@@ -5746,11 +5732,13 @@ public class CameraController2 extends CameraController {
                                         // don't throw exception as we don't want to show error toast, as it may be that another request to start preview is already active
                                         if( MyDebug.LOG )
                                             Log.d(TAG, "camera is no longer open");
+                                        AppCoroutines.completeSignal(session_signal);
                                         return;
                                     }
                                     else if( app_is_paused ) {
                                         if( MyDebug.LOG )
                                             Log.d(TAG, "don't start session as app is pausing");
+                                        AppCoroutines.completeSignal(session_signal);
                                         return;
                                     }
                                     camera.createCaptureSession(sessionConfiguration);
@@ -5769,22 +5757,15 @@ public class CameraController2 extends CameraController {
                                         // don't throw exception as we don't want to show error toast, as it may be that another request to start preview is already active
                                         if( MyDebug.LOG )
                                             Log.d(TAG, "camera is no longer open");
+                                        AppCoroutines.completeSignal(session_signal);
                                         return;
                                     }
                                     else if( app_is_paused ) {
                                         if( MyDebug.LOG )
                                             Log.d(TAG, "don't start session as app is pausing");
+                                        AppCoroutines.completeSignal(session_signal);
                                         return;
                                     }
-                                    /*{
-                                        // test
-                                        try {
-                                            Thread.sleep(test_force_slow_preview_start_ms); // test slow to start preview
-                                        }
-                                        catch(InterruptedException e) {
-                                            throw new RuntimeException(e);
-                                        }
-                                    }*/
                                     camera.createCaptureSession(surfaces,
                                             myStateCallback,
                                             handler);
@@ -5806,21 +5787,9 @@ public class CameraController2 extends CameraController {
             if( wait_until_started ) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "wait until session created...");
-                // n.b., we use the background_camera_lock lock instead of a separate lock, so that it's safe to call this
-                // method under the background_camera_lock (if we did so but used a separate lock, we'd hang here, because
-                // MyStateCallback.onConfigured() needs to lock on background_camera_lock, before it completes and sets
-                // myStateCallback.callback_done to true.
-                synchronized( background_camera_lock ) {
-                    while( !myStateCallback.callback_done ) {
-                        try {
-                            // release the lock, and wait until myStateCallback calls notifyAll()
-                            background_camera_lock.wait();
-                        }
-                        catch(InterruptedException e) {
-                            MyDebug.logStackTrace(TAG, "InterruptedException from background_camera_lock.wait()", e);
-                        }
-                    }
-                }
+                // wait on the coroutine signal without holding background_camera_lock, so that
+                // MyStateCallback.onConfigured() can acquire background_camera_lock to update state
+                AppCoroutines.awaitSignalBlocking(session_signal);
                 if( MyDebug.LOG ) {
                     if( captureSession != null )
                         Log.d(TAG, "created captureSession: " + captureSession);
@@ -6040,6 +6009,7 @@ public class CameraController2 extends CameraController {
         AutoFocusCallback push_autofocus_cb = null;
         synchronized( background_camera_lock ) {
             fake_precapture_torch_focus_performed = false;
+            autofocus_generation++;
             if( !hasCaptureSession() ) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "no camera or capture session");
@@ -6109,6 +6079,8 @@ public class CameraController2 extends CameraController {
             this.capture_follows_autofocus_hint = capture_follows_autofocus_hint;
             this.autofocus_cb = cb;
             this.autofocus_time_ms = System.currentTimeMillis();
+            final int af_generation = autofocus_generation;
+            boolean delay_af_trigger = false;
             try {
                 if( use_fake_precapture_mode ) {
                     boolean want_flash = false;
@@ -6132,7 +6104,7 @@ public class CameraController2 extends CameraController {
                         test_fake_flash_focus++;
                         fake_precapture_torch_focus_performed = true;
                         setRepeatingRequest(afBuilder.build());
-                        // We sleep for a short time as on some devices (e.g., OnePlus 3T), the torch will turn off when autofocus
+                        // We need a short delay as on some devices (e.g., OnePlus 3T), the torch will turn off when autofocus
                         // completes even if we don't want that (because we'll be taking a photo).
                         // Note that on other devices such as Nexus 6, this problem doesn't occur even if we don't have a separate
                         // setRepeatingRequest.
@@ -6141,21 +6113,19 @@ public class CameraController2 extends CameraController {
                         // needed to increase to 200ms! Otherwise photos come out too dark for flash on if doing touch to focus then
                         // quickly taking a photo. (It also work to previously switch to CONTROL_AE_MODE_ON/FLASH_MODE_OFF first,
                         // but then the same problem shows up on OnePlus 3T again!)
-                        try {
-                            Thread.sleep(200);
-                        }
-                        catch(InterruptedException e) {
-                            MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
-                        }
+                        // Instead of sleeping (which would block the UI thread), the rest of the trigger is scheduled after a delay.
+                        delay_af_trigger = true;
                     }
                 }
 
-                // Camera2Basic sets a trigger with capture
-                // Google Camera sets to idle with a repeating request, then sets af trigger to start with a capture
-                afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
-                setRepeatingRequest(afBuilder.build());
-                afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
-                capture(afBuilder.build());
+                if( !delay_af_trigger ) {
+                    // Camera2Basic sets a trigger with capture
+                    // Google Camera sets to idle with a repeating request, then sets af trigger to start with a capture
+                    afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+                    setRepeatingRequest(afBuilder.build());
+                    afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+                    capture(afBuilder.build());
+                }
             }
             catch(CameraAccessException | IllegalStateException e) {
                 // got IllegalStateException as a Google Play exception - this means the capture session is already closed
@@ -6167,9 +6137,56 @@ public class CameraController2 extends CameraController {
                 this.autofocus_time_ms = -1;
                 this.capture_follows_autofocus_hint = false;
             }
-            afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE); // ensure set back to idle
+            if( delay_af_trigger ) {
+                AppCoroutines.launchMainDelayed(200, () -> finishAutoFocusTrigger(afBuilder, af_generation));
+            }
+            else {
+                afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE); // ensure set back to idle
+            }
         }
 
+        if( push_autofocus_cb != null ) {
+            // should call callbacks without a lock
+            push_autofocus_cb.onAutoFocus(false);
+        }
+    }
+
+    /** Continues starting the autofocus trigger after the fake-flash torch warm-up delay. */
+    private void finishAutoFocusTrigger(final CaptureRequest.Builder afBuilder, final int af_generation) {
+        AutoFocusCallback push_autofocus_cb = null;
+        synchronized( background_camera_lock ) {
+            if( af_generation != autofocus_generation ) {
+                // a newer autofocus request or cancelAutoFocus() superseded this one
+                return;
+            }
+            if( !hasCaptureSession() || afBuilder != previewBuilder ) {
+                state = STATE_NORMAL;
+                precapture_state_change_time_ms = -1;
+                push_autofocus_cb = autofocus_cb;
+                autofocus_cb = null;
+                this.autofocus_time_ms = -1;
+                this.capture_follows_autofocus_hint = false;
+            }
+            else {
+                try {
+                    afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
+                    setRepeatingRequest(afBuilder.build());
+                    afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START);
+                    capture(afBuilder.build());
+                }
+                catch(CameraAccessException | IllegalStateException e) {
+                    // got IllegalStateException as a Google Play exception - this means the capture session is already closed
+                    MyDebug.logStackTrace(TAG, "failed to autofocus", e);
+                    state = STATE_NORMAL;
+                    precapture_state_change_time_ms = -1;
+                    push_autofocus_cb = autofocus_cb;
+                    autofocus_cb = null;
+                    this.autofocus_time_ms = -1;
+                    this.capture_follows_autofocus_hint = false;
+                }
+                afBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE); // ensure set back to idle
+            }
+        }
         if( push_autofocus_cb != null ) {
             // should call callbacks without a lock
             push_autofocus_cb.onAutoFocus(false);
@@ -6233,6 +6250,7 @@ public class CameraController2 extends CameraController {
             previewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE);
             this.autofocus_cb = null;
             this.autofocus_time_ms = -1;
+            this.autofocus_generation++;
             this.capture_follows_autofocus_hint = false;
             state = STATE_NORMAL;
             precapture_state_change_time_ms = -1;
@@ -6438,12 +6456,7 @@ public class CameraController2 extends CameraController {
                             release();
                         }
                     });
-                    try {
-                        Thread.sleep(1000);
-                    }
-                    catch(InterruptedException e) {
-                        MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
-                    }
+                    AppCoroutines.delayBlocking(1000);
                 }
                 try {
                     if( MyDebug.LOG )
@@ -6963,6 +6976,43 @@ public class CameraController2 extends CameraController {
         }
     }
 
+    private void scheduleNextContinuousBurst(final int continuous_burst_rate_ms) {
+        AppCoroutines.cancel(continuous_burst_job);
+        continuous_burst_job = scheduleOnCameraHandler(continuous_burst_rate_ms, () -> {
+            // note, even if continuous_burst_in_progress has become false by this point, still take one last
+            // photo, as need to ensure that we have a request with RequestTagType.CAPTURE, as well as ensuring
+            // we call the onCompleted() method of the callback
+            if( MyDebug.LOG ) {
+                Log.d(TAG, "take next continuous burst");
+                Log.d(TAG, "continuous_burst_in_progress: " + continuous_burst_in_progress);
+                Log.d(TAG, "n_burst: " + n_burst);
+            }
+            if( n_burst >= 5 || n_burst_raw >= 5 ) {
+                // Nokia 8 in std mode without post-processing options doesn't a limit of 10 (we only hit this
+                // if it's set to "n_burst >= 5")
+                // But Galaxy S24+ is slower, so need to set this limit not too high (otherwise we have a long
+                // lag of taking photos after releasing continuous burst). Also with the limit set to 10 or more,
+                // on Galaxy S24+ the preview can end up pausing during continuous burst, or in some cases
+                // taking a photo hangs.
+                if( MyDebug.LOG ) {
+                    Log.d(TAG, "...but wait for continuous burst, as waiting for too many photos");
+                }
+                //throw new RuntimeException(); // test
+                scheduleNextContinuousBurst(continuous_burst_rate_ms);
+            }
+            else if( picture_cb.imageQueueWouldBlock(n_burst_raw, n_burst+1) ) {
+                if( MyDebug.LOG ) {
+                    Log.d(TAG, "...but wait for continuous burst, as image queue would block");
+                }
+                //throw new RuntimeException(); // test
+                scheduleNextContinuousBurst(continuous_burst_rate_ms);
+            }
+            else {
+                takePictureBurst(true);
+            }
+        });
+    }
+
     private void doTakePhotoBurst(CaptureRequest request, CaptureRequest last_request) throws CameraAccessException {
         if( burst_type == BurstType.BURSTTYPE_CONTINUOUS ) {
             if( MyDebug.LOG ) {
@@ -6974,44 +7024,8 @@ public class CameraController2 extends CameraController {
             captureSession.capture(continuous_burst_in_progress ? request : last_request, previewCaptureCallback, handler);
 
             if( continuous_burst_in_progress ) {
-                final int continuous_burst_rate_ms = 100;
                 // also take the next burst after a delay
-                handler.postDelayed(new Runnable() {
-                    @Override
-                    public void run() {
-                        // note, even if continuous_burst_in_progress has become false by this point, still take one last
-                        // photo, as need to ensure that we have a request with RequestTagType.CAPTURE, as well as ensuring
-                        // we call the onCompleted() method of the callback
-                        if( MyDebug.LOG ) {
-                            Log.d(TAG, "take next continuous burst");
-                            Log.d(TAG, "continuous_burst_in_progress: " + continuous_burst_in_progress);
-                            Log.d(TAG, "n_burst: " + n_burst);
-                        }
-                        if( n_burst >= 5 || n_burst_raw >= 5 ) {
-                            // Nokia 8 in std mode without post-processing options doesn't a limit of 10 (we only hit this
-                            // if it's set to "n_burst >= 5")
-                            // But Galaxy S24+ is slower, so need to set this limit not too high (otherwise we have a long
-                            // lag of taking photos after releasing continuous burst). Also with the limit set to 10 or more,
-                            // on Galaxy S24+ the preview can end up pausing during continuous burst, or in some cases
-                            // taking a photo hangs.
-                            if( MyDebug.LOG ) {
-                                Log.d(TAG, "...but wait for continuous burst, as waiting for too many photos");
-                            }
-                            //throw new RuntimeException(); // test
-                            handler.postDelayed(this, continuous_burst_rate_ms);
-                        }
-                        else if( picture_cb.imageQueueWouldBlock(n_burst_raw, n_burst+1) ) {
-                            if( MyDebug.LOG ) {
-                                Log.d(TAG, "...but wait for continuous burst, as image queue would block");
-                            }
-                            //throw new RuntimeException(); // test
-                            handler.postDelayed(this, continuous_burst_rate_ms);
-                        }
-                        else {
-                            takePictureBurst(true);
-                        }
-                    }
-                }, continuous_burst_rate_ms);
+                scheduleNextContinuousBurst(100);
             }
         }
         else {
@@ -8612,16 +8626,11 @@ public class CameraController2 extends CameraController {
                 // focus and lose the focus callback that was going to trigger the next repeat photo! This shows
                 // up on testContinuousPictureFocusRepeat() on Nexus 7, but can be autotested on other devices
                 // with the flag, see testContinuousPictureFocusRepeatWaitCaptureResult().
-                try {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "test_wait_capture_result: waiting...");
-                    // 200ms is enough to test the problem with testTakePhotoRawWaitCaptureResult() on Nexus 6, but use 500ms to be sure
-                    // 200ms is enough to test the problem with testContinuousPictureFocusRepeatWaitCaptureResult() on Nokia 8, but use 500ms to be sure
-                    Thread.sleep(500);
-                }
-                catch(InterruptedException e) {
-                    MyDebug.logStackTrace(TAG, "InterruptedException from sleep", e);
-                }
+                if( MyDebug.LOG )
+                    Log.d(TAG, "test_wait_capture_result: waiting...");
+                // 200ms is enough to test the problem with testTakePhotoRawWaitCaptureResult() on Nexus 6, but use 500ms to be sure
+                // 200ms is enough to test the problem with testContinuousPictureFocusRepeatWaitCaptureResult() on Nokia 8, but use 500ms to be sure
+                AppCoroutines.delayBlocking(500);
             }
 
             if( onRawImageAvailableListener != null ) {
@@ -8793,30 +8802,28 @@ public class CameraController2 extends CameraController {
                     if( MyDebug.LOG )
                         Log.d(TAG, "take picture after delay for long manual exposure");
                     if( hasCaptureSession() ) { // make sure camera wasn't released in the meantime
-                        // need to wait a further ~500ms for Galaxy S10e at least (although on Galaxy S24+, it's fine if we don't do via a postDelayed at all)
-                        handler.postDelayed(new Runnable() {
-                            @Override
-                            public void run() {
-                                try {
-                                    run_post_capture.call();
-                                    run_post_capture = null;
-                                    // now put preview back to normal
-                                    if( camera_settings.setAEMode(previewBuilder, false) ) {
-                                        setRepeatingRequest();
-                                    }
-                                }
-                                catch(CameraAccessException e) {
-                                    MyDebug.logStackTrace(TAG, "failed to take picture after delay for long manual exposure", e);
-                                    jpeg_todo = false;
-                                    raw_todo = false;
-                                    picture_cb = null;
-                                    if( take_picture_error_cb != null ) {
-                                        take_picture_error_cb.onError();
-                                        take_picture_error_cb = null;
-                                    }
+                        // need to wait a further ~500ms for Galaxy S10e at least (although on Galaxy S24+, it's fine if we don't delay at all)
+                        AppCoroutines.cancel(post_capture_job);
+                        post_capture_job = scheduleOnCameraHandler(500, () -> {
+                            try {
+                                run_post_capture.call();
+                                run_post_capture = null;
+                                // now put preview back to normal
+                                if( camera_settings.setAEMode(previewBuilder, false) ) {
+                                    setRepeatingRequest();
                                 }
                             }
-                        }, 500);
+                            catch(CameraAccessException e) {
+                                MyDebug.logStackTrace(TAG, "failed to take picture after delay for long manual exposure", e);
+                                jpeg_todo = false;
+                                raw_todo = false;
+                                picture_cb = null;
+                                if( take_picture_error_cb != null ) {
+                                    take_picture_error_cb.onError();
+                                    take_picture_error_cb = null;
+                                }
+                            }
+                        });
 
                         /*try {
                             run_post_capture.call();

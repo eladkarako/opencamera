@@ -10,7 +10,6 @@ import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
 import android.preference.PreferenceManager;
 import android.util.Log;
@@ -92,12 +91,9 @@ public class BluetoothRemoteControl {
                 // false (which will be the case if not on Android 12+), but just to be safe
                 return;
             }
-            Handler handler = new Handler();
-            handler.postDelayed(new Runnable() {
-                public void run() {
-                    bluetoothLeService.connect(remoteDeviceAddress);
-                }
-            }, 5000);
+            net.sourceforge.opencamera.AppCoroutines.launchMainDelayed(5000, () -> {
+                bluetoothLeService.connect(remoteDeviceAddress);
+            });
 
         }
 

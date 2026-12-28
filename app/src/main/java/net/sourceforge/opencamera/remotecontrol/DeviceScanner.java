@@ -14,7 +14,6 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
 import android.preference.PreferenceManager;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
@@ -31,6 +30,7 @@ import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import net.sourceforge.opencamera.AppCoroutines;
 import net.sourceforge.opencamera.MyDebug;
 import net.sourceforge.opencamera.PreferenceKeys;
 import net.sourceforge.opencamera.R;
@@ -44,7 +44,6 @@ public class DeviceScanner extends AppCompatActivity {
     private LeDeviceListAdapter leDeviceListAdapter;
     private BluetoothAdapter bluetoothAdapter;
     private boolean is_scanning;
-    private Handler bluetoothHandler;
     private SharedPreferences mSharedPreferences;
 
     private static final int REQUEST_ENABLE_BT = 1;
@@ -54,7 +53,6 @@ public class DeviceScanner extends AppCompatActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_device_select);
-        bluetoothHandler = new Handler();
 
         if( !useAndroid12BluetoothPermissions() ) {
             if( MyDebug.LOG )
@@ -377,17 +375,14 @@ public class DeviceScanner extends AppCompatActivity {
 
         if( enable ) {
             // stop scanning after certain time
-            bluetoothHandler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    if( MyDebug.LOG )
-                        Log.d(TAG, "stop scanning after delay");
-                    /*is_scanning = false;
-                    bluetoothAdapter.stopLeScan(mLeScanCallback);
-                    invalidateOptionsMenu();*/
-                    scanLeDevice(false);
-                }
-            }, 10000);
+            AppCoroutines.launchMainDelayed(10000, () -> {
+                if( MyDebug.LOG )
+                    Log.d(TAG, "stop scanning after delay");
+                /*is_scanning = false;
+                bluetoothAdapter.stopLeScan(mLeScanCallback);
+                invalidateOptionsMenu();*/
+                scanLeDevice(false);
+            });
 
             is_scanning = true;
             bluetoothAdapter.startLeScan(mLeScanCallback);

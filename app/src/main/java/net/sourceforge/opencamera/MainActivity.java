@@ -25,9 +25,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
+
+import kotlinx.coroutines.Job;
 
 import android.Manifest;
 import android.app.Fragment;
@@ -49,8 +48,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
-import android.os.Handler;
-import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.preference.Preference;
 import android.preference.PreferenceFragment;
@@ -146,10 +143,10 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     private final Map<Integer, Bitmap> preloaded_bitmap_resources = new Hashtable<>();
     private ValueAnimator gallery_save_anim;
     private boolean last_continuous_fast_burst; // whether the last photo operation was a continuous_fast_burst
-    private Future<?> update_gallery_future;
+    private Job update_gallery_job;
 
-    private TextToSpeech textToSpeech;
-    private boolean textToSpeechSuccess;
+    private volatile TextToSpeech textToSpeech;
+    private volatile boolean textToSpeechSuccess;
 
     private AudioListener audio_listener; // may be null - created when needed
 
@@ -629,10 +626,10 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
 
         // initialise text to speech engine
         textToSpeechSuccess = false;
-        // run in separate thread so as to not delay startup time
-        new Thread(new Runnable() {
+        // initialise on an IO coroutine so as to not delay startup time
+        AppCoroutines.launchIO(new Runnable() {
             public void run() {
-                textToSpeech = new TextToSpeech(MainActivity.this, new TextToSpeech.OnInitListener() {
+                final TextToSpeech tts = new TextToSpeech(MainActivity.this, new TextToSpeech.OnInitListener() {
                     @Override
                     public void onInit(int status) {
                         if( MyDebug.LOG )
@@ -648,8 +645,9 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                         }
                     }
                 });
+                textToSpeech = tts;
             }
-        }).start();
+        });
 
         // handle on back behaviour
         popupOnBackPressedCallback = new PopupOnBackPressedCallback(false);
@@ -1573,8 +1571,8 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             createImageSavingNotification();
         }
 
-        if( update_gallery_future != null ) {
-            update_gallery_future.cancel(true);
+        if( update_gallery_job != null ) {
+            AppCoroutines.cancel(update_gallery_job);
         }
 
         // intentionally do this again, just in case something turned location on since - keep this right at the end:
@@ -3161,17 +3159,14 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                 Log.d(TAG, "updateForSettings: time after pause: " + (System.currentTimeMillis() - debug_time));
             }
 
-            Handler handler = new Handler();
-            // We run setupCamera on the UI thread, but we do it on a post-delayed so that the dimming effect (for Camera2 API) has a chance to run.
-            // Even if allow_dim==false, still run as a postDelayed (a) for consistency, (b) to allow UI to run for a bit (to avoid risk of slow frames).
-            handler.postDelayed(new Runnable() {
-                public void run() {
-                    // if we ever support calling this with wait_until_started==true, beware of trying to change resolution repeatedly when the popup menu
-                    // is open - as currently we'll have problems if trying to calling updateForSettings when preview is already starting on background
-                    // thread (see above)
-                    preview.setupCamera(false, true, null);
-                }
-            }, DrawPreview.dim_effect_time_c+16); // +16 to allow time for a frame update to run
+            // We run setupCamera on the UI thread, but we do it on a delayed coroutine so that the dimming effect (for Camera2 API) has a chance to run.
+            // Even if allow_dim==false, still run delayed (a) for consistency, (b) to allow UI to run for a bit (to avoid risk of slow frames).
+            AppCoroutines.launchMainDelayed(DrawPreview.dim_effect_time_c+16, () -> {
+                // if we ever support calling this with wait_until_started==true, beware of trying to change resolution repeatedly when the popup menu
+                // is open - as currently we'll have problems if trying to calling updateForSettings when preview is already starting on background
+                // thread (see above)
+                preview.setupCamera(false, true, null);
+            }); // +16 to allow time for a frame update to run
         }
         // don't set block_startup_toast to false yet, as camera might be closing/opening on background thread
         if( toast_message != null && !toast_message.isEmpty() )
@@ -3636,30 +3631,26 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                             // with 0 navigation_gap followed by the call with the correct non-zero values -
                             // posting the call to layoutUI means it runs after the second call, so we have the
                             // correct navigation_gap.
-                            Handler handler = new Handler();
-                            handler.post(new Runnable() {
-                                @Override
-                                public void run() {
+                            AppCoroutines.launchMain(() -> {
+                                if( MyDebug.LOG )
+                                    Log.d(TAG, "runnable for change in navigation_gap due to orientation change");
+                                if( navigation_gap != 0 ) {
                                     if( MyDebug.LOG )
-                                        Log.d(TAG, "runnable for change in navigation_gap due to orientation change");
-                                    if( navigation_gap != 0 ) {
-                                        if( MyDebug.LOG )
-                                            Log.d(TAG, "set FLAG_LAYOUT_NO_LIMITS");
-                                        showUnderNavigation(true);
-                                    }
-                                    else {
-                                        if( MyDebug.LOG )
-                                            Log.d(TAG, "clear FLAG_LAYOUT_NO_LIMITS");
-                                        showUnderNavigation(false);
-                                    }
-                                    // needed for OnePlus Pad when rotating, to avoid delay in updating last_take_photo_top_time (affects placement of on-screen text e.g. zoom)
-                                    // need to do this from handler for this to take effect (otherwise last_take_photo_top_time won't update to new value)
-                                    applicationInterface.getDrawPreview().onNavigationGapChanged();
-
-                                    if( MyDebug.LOG )
-                                        Log.d(TAG, "layout UI due to changing navigation_gap");
-                                    mainUI.layoutUI();
+                                        Log.d(TAG, "set FLAG_LAYOUT_NO_LIMITS");
+                                    showUnderNavigation(true);
                                 }
+                                else {
+                                    if( MyDebug.LOG )
+                                        Log.d(TAG, "clear FLAG_LAYOUT_NO_LIMITS");
+                                    showUnderNavigation(false);
+                                }
+                                // needed for OnePlus Pad when rotating, to avoid delay in updating last_take_photo_top_time (affects placement of on-screen text e.g. zoom)
+                                // need to do this from a posted task for this to take effect (otherwise last_take_photo_top_time won't update to new value)
+                                applicationInterface.getDrawPreview().onNavigationGapChanged();
+
+                                if( MyDebug.LOG )
+                                    Log.d(TAG, "layout UI due to changing navigation_gap");
+                                mainUI.layoutUI();
                             });
                         }
                     }
@@ -3767,14 +3758,12 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     }
 
 
-    private Handler immersive_timer_handler = null;
-    private Runnable immersive_timer_runnable = null;
+    private Job immersive_timer_job = null;
 
     private void cancelImmersiveTimer() {
-        if( immersive_timer_handler != null && immersive_timer_runnable != null ) {
-            immersive_timer_handler.removeCallbacks(immersive_timer_runnable);
-            immersive_timer_handler = null;
-            immersive_timer_runnable = null;
+        if( immersive_timer_job != null ) {
+            AppCoroutines.cancel(immersive_timer_job);
+            immersive_timer_job = null;
         }
     }
 
@@ -3785,17 +3774,13 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             // problem that even after onPause, we can end up here via various callbacks
             return;
         }
-        immersive_timer_handler = new Handler();
-        immersive_timer_handler.postDelayed(immersive_timer_runnable = new Runnable(){
-            @Override
-            public void run(){
-                if( MyDebug.LOG )
-                    Log.d(TAG, "setImmersiveTimer: run");
-                // even though timer should have been cancelled when in background, check app_is_paused just in case
-                if( !app_is_paused && !camera_in_background && !popupIsOpen() && usingKitKatImmersiveMode() )
-                    setImmersiveMode(true);
-            }
-        }, 5000);
+        immersive_timer_job = AppCoroutines.launchMainDelayed(5000, () -> {
+            if( MyDebug.LOG )
+                Log.d(TAG, "setImmersiveTimer: run");
+            // even though timer should have been cancelled when in background, check app_is_paused just in case
+            if( !app_is_paused && !camera_in_background && !popupIsOpen() && usingKitKatImmersiveMode() )
+                setImmersiveMode(true);
+        });
     }
 
     public void initImmersiveMode() {
@@ -4069,12 +4054,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
     public void showAlert(final AlertDialog alert) {
         if( MyDebug.LOG )
             Log.d(TAG, "showAlert");
-        Handler handler = new Handler();
-        handler.postDelayed(new Runnable() {
-            public void run() {
-                alert.show();
-            }
-        }, 20);
+        AppCoroutines.launchMainDelayed(20, () -> alert.show());
         // note that 1ms usually fixes the problem, but not always; 10ms seems fine, have set 20ms
         // just in case
     }
@@ -4191,10 +4171,10 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         // Otherwise if user takes a photo whilst the background task is still running, the thumbnail from the latest photo will
         // be overridden when the background task completes. This is more likely when using SAF on Android 10+ with scoped storage,
         // due to SAF's poor performance for folders with large number of files.
-        if( update_gallery_future != null ) {
+        if( update_gallery_job != null ) {
             if( MyDebug.LOG )
-                Log.d(TAG, "cancel update_gallery_future");
-            update_gallery_future.cancel(true);
+                Log.d(TAG, "cancel update_gallery_job");
+            AppCoroutines.cancel(update_gallery_job);
         }
         ImageButton galleryButton = this.findViewById(R.id.gallery);
         galleryButton.setImageBitmap(thumbnail);
@@ -4213,7 +4193,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             Log.d(TAG, "updateGalleryIcon");
             debug_time = System.currentTimeMillis();
         }
-        if( update_gallery_future != null ) {
+        if( update_gallery_job != null ) {
             Log.d(TAG, "previous updateGalleryIcon task already running");
             return;
         }
@@ -4221,8 +4201,6 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
         SharedPreferences sharedPreferences = PreferenceManager.getDefaultSharedPreferences(this);
         String ghost_image_pref = sharedPreferences.getString(PreferenceKeys.GhostImagePreferenceKey, "preference_ghost_image_off");
         final boolean ghost_image_last = ghost_image_pref.equals("preference_ghost_image_last");
-
-        final Handler handler = new Handler(Looper.getMainLooper());
 
         //new AsyncTask<Void, Void, Bitmap>() {
         Runnable runnable = new Runnable() {
@@ -4321,7 +4299,7 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                 //return thumbnail;
 
                 final Bitmap thumbnail_f = thumbnail;
-                handler.post(new Runnable() {
+                AppCoroutines.launchMain(new Runnable() {
                     @Override
                     public void run() {
                         onPostExecute(thumbnail_f);
@@ -4334,10 +4312,10 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
             private void onPostExecute(Bitmap thumbnail) {
                 if( MyDebug.LOG )
                     Log.d(TAG, "onPostExecute");
-                if( update_gallery_future != null && update_gallery_future.isCancelled() ) {
+                if( update_gallery_job == null || AppCoroutines.isCancelled(update_gallery_job) ) {
                     if( MyDebug.LOG )
                         Log.d(TAG, "was cancelled");
-                    update_gallery_future = null;
+                    update_gallery_job = null;
                     return;
                 }
                 // since we're now setting the thumbnail to the latest media on disk, we need to make sure clicking the Gallery goes to this
@@ -4361,25 +4339,12 @@ public class MainActivity extends AppCompatActivity implements PreferenceFragmen
                     updateGalleryIconToBlank();
                 }
 
-                update_gallery_future = null;
+                update_gallery_job = null;
             }
         //}.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR);
         };
 
-        // suppressing the warning "AutoCloseable used without try-with-resources" - problem that
-        // executor.close() would wait until submitted tasks are complete, which defeats the point
-        // of wanting to run on the background thread! Instead we call shutdown(), which prevents
-        // new tasks being submitted but doesn't block.
-        //noinspection resource
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try {
-            //executor.execute(runnable);
-            update_gallery_future = executor.submit(runnable);
-        }
-        finally {
-            if( executor != null )
-                executor.shutdown();
-        }
+        update_gallery_job = AppCoroutines.launchIO(runnable);
 
         if( MyDebug.LOG )
             Log.d(TAG, "updateGalleryIcon: total time to update gallery icon: " + (System.currentTimeMillis() - debug_time));

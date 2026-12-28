@@ -9,10 +9,8 @@ import java.util.ArrayList;
 import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
-import java.util.Timer;
-import java.util.TimerTask;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+
+import kotlinx.coroutines.Job;
 
 import net.sourceforge.opencamera.cameracontroller.CameraController;
 import net.sourceforge.opencamera.cameracontroller.RawImage;
@@ -45,7 +43,6 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.Handler;
 import android.os.ParcelFileDescriptor;
 import android.preference.PreferenceManager;
 import android.provider.DocumentsContract;
@@ -104,8 +101,12 @@ public class MyApplicationInterface extends BasicApplicationInterface {
     private File last_video_file = null;
     private Uri last_video_file_uri = null;
 
-    private final Timer subtitleVideoTimer = new Timer();
-    private TimerTask subtitleVideoTimerTask;
+    private interface VideoSubtitleTask extends Runnable {
+        void close();
+    }
+
+    private Job subtitleVideoJob;
+    private VideoSubtitleTask subtitleVideoTask;
 
     private final Rect text_bounds = new Rect();
     private boolean used_front_screen_flash ;
@@ -2163,13 +2164,14 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         //final String preference_stamp_geo_address = this.getStampGeoAddressPref();
         final boolean store_location = getGeotaggingPref();
         final boolean store_geo_direction = getGeodirectionPref();
-        class SubtitleVideoTimerTask extends TimerTask {
+        class SubtitleVideoTask implements VideoSubtitleTask {
             // need to keep a reference to pfd_saf for as long as writer, to avoid getting garbage collected - see https://sourceforge.net/p/opencamera/tickets/417/
             private ParcelFileDescriptor pfd_saf;
             private OutputStreamWriter writer;
             private Uri uri;
             private int count = 1;
             private long min_video_time_from = 0;
+            private volatile boolean closed = false;
 
             private String getSubtitleFilename(String video_filename) {
                 if( MyDebug.LOG )
@@ -2186,7 +2188,10 @@ public class MyApplicationInterface extends BasicApplicationInterface {
 
             public void run() {
                 if( MyDebug.LOG )
-                    Log.d(TAG, "SubtitleVideoTimerTask run");
+                    Log.d(TAG, "SubtitleVideoTask run");
+                if( closed ) {
+                    return;
+                }
                 long video_time = main_activity.getPreview().getVideoTime(true); // n.b., in case of restarts due to max filesize, we only want the time for this video file!
                 if( !main_activity.getPreview().isVideoRecording() ) {
                     if( MyDebug.LOG )
@@ -2309,6 +2314,9 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                 String subtitle_time_to = TextFormatter.formatTimeMS(video_time_to);
                 try {
                     synchronized( this ) {
+                        if( closed ) {
+                            return;
+                        }
                         if( writer == null ) {
                             if( video_method == VideoMethod.FILE ) {
                                 String subtitle_filename = last_video_file.getAbsolutePath();
@@ -2350,11 +2358,11 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                                     }
                                     catch(IllegalArgumentException e) {
                                         // can happen for mediastore method if invalid ContentResolver.insert() call
-                                        MyDebug.logStackTrace(TAG, "IllegalArgumentException from SubtitleVideoTimerTask inserting to mediastore", e);
+                                        MyDebug.logStackTrace(TAG, "IllegalArgumentException from SubtitleVideoTask inserting to mediastore", e);
                                         throw new IOException();
                                     }
                                     catch(IllegalStateException e) {
-                                        MyDebug.logStackTrace(TAG, "IllegalStateException from SubtitleVideoTimerTask inserting to mediastore", e);
+                                        MyDebug.logStackTrace(TAG, "IllegalStateException from SubtitleVideoTask inserting to mediastore", e);
                                         throw new IOException();
                                     }
                                     if( uri == null ) {
@@ -2383,15 +2391,16 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                     count++;
                 }
                 catch(IOException e) {
-                    MyDebug.logStackTrace(TAG, "SubtitleVideoTimerTask failed to create or write", e);
+                    MyDebug.logStackTrace(TAG, "SubtitleVideoTask failed to create or write", e);
                 }
                 if( MyDebug.LOG )
-                    Log.d(TAG, "SubtitleVideoTimerTask exit");
+                    Log.d(TAG, "SubtitleVideoTask exit");
             }
 
-            public boolean cancel() {
+            public void close() {
                 if( MyDebug.LOG )
-                    Log.d(TAG, "SubtitleVideoTimerTask cancel");
+                    Log.d(TAG, "SubtitleVideoTask cancel");
+                closed = true;
                 synchronized( this ) {
                     if( writer != null ) {
                         if( MyDebug.LOG )
@@ -2421,10 +2430,24 @@ public class MyApplicationInterface extends BasicApplicationInterface {
                         }
                     }
                 }
-                return super.cancel();
             }
         }
-        subtitleVideoTimer.schedule(subtitleVideoTimerTask = new SubtitleVideoTimerTask(), 0, 1000);
+        SubtitleVideoTask task = new SubtitleVideoTask();
+        subtitleVideoTask = task;
+        subtitleVideoJob = AppCoroutines.launchIOPeriodic(0, 1000, task);
+    }
+
+    private void stopVideoSubtitlesTask() {
+        if( subtitleVideoJob != null ) {
+            AppCoroutines.cancel(subtitleVideoJob);
+            subtitleVideoJob = null;
+        }
+        if( subtitleVideoTask != null ) {
+            final VideoSubtitleTask task = subtitleVideoTask;
+            subtitleVideoTask = null;
+            // closing the writer / updating MediaStore can block, so do it off the main thread
+            AppCoroutines.launchIO(task::close);
+        }
     }
 
     @Override
@@ -2494,10 +2517,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
             // ability to switch between auto and manual
             main_activity.getMainUI().setupExposureUI();
         }
-        if( subtitleVideoTimerTask != null ) {
-            subtitleVideoTimerTask.cancel();
-            subtitleVideoTimerTask = null;
-        }
+        stopVideoSubtitlesTask();
 
         completeVideo(video_method, uri);
         boolean done = broadcastVideo(video_method, uri, filename);
@@ -2530,23 +2550,13 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         else if( done && !main_activity.isAppPaused() ) {
             // create thumbnail
             // no need to do this if we are stopping video due to pausing
-            // run on background thread, as we've had ANRs from retriever.getFrameAtTime()
-            // ignore warning to use try with resources - as that would mean it calls close() which blocks until thread completes
-            // use shutdown() instead
-            //noinspection resource
-            ExecutorService executor = Executors.newSingleThreadExecutor();
-            try {
-                executor.execute(new Runnable() {
-                    @Override
-                    public void run() {
-                        createVideoThumbnail(video_method, uri, filename);
-                    }
-                });
-            }
-            finally {
-                if( executor != null )
-                    executor.shutdown();
-            }
+            // run on an IO coroutine, as we've had ANRs from retriever.getFrameAtTime()
+            AppCoroutines.launchIO(new Runnable() {
+                @Override
+                public void run() {
+                    createVideoThumbnail(video_method, uri, filename);
+                }
+            });
         }
     }
 
@@ -2634,9 +2644,8 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         broadcastVideo(video_method, uri, filename);
 
         // also need to restart subtitles file
-        if( subtitleVideoTimerTask != null ) {
-            subtitleVideoTimerTask.cancel();
-            subtitleVideoTimerTask = null;
+        if( subtitleVideoTask != null ) {
+            stopVideoSubtitlesTask();
 
             // No need to check if option for subtitles is set, if we were already saving subtitles.
             // Assume that video_method is unchanged between old and new video file when restarting.
@@ -3939,13 +3948,7 @@ public class MyApplicationInterface extends BasicApplicationInterface {
         // But works okay if we call after a delay. 100ms works fine on Nexus 7 and Galaxy Nexus, but set to 500 just to be safe.
         // Also note that if using option to strip all exif tags, we won't be able to find the previous most recent image - but not
         // much we can do here when the user is using that option.
-        final Handler handler = new Handler();
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                main_activity.updateGalleryIcon();
-            }
-        }, 500);
+        AppCoroutines.launchMainDelayed(500, () -> main_activity.updateGalleryIcon());
     }
 
     /** Called when StorageUtils scans a saved photo with MediaScannerConnection.scanFile.

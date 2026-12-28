@@ -21,7 +21,7 @@ import java.util.TimeZone;
 
 /** Methods related to handling exif tags.
  */
-public class ExifHandler extends Thread {
+public class ExifHandler {
     private static final String TAG = "ExifHandler";
 
     /** Transfers device exif info. Should only be called if request.remove_device_exif == Request.RemoveDeviceExif.OFF.
