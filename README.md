@@ -76,7 +76,7 @@ Replaced all (most, see below) app-level concurrency primitives (`AsyncTask`, `T
 - Parallel CPU/IO work now uses `AppCoroutines.runParallelBlocking` / async-style dispatch, and serialized work (e.g. `ImageSaver`, subtitle writing) uses the coroutine queue/periodic helpers.
 - Blocking waits in `CameraController2` open-camera and capture-session startup were converted to `CompletableDeferred` signals with coroutine-delayed timeouts.
 
-some of the original handlers were keps for now (I had a good reason): 
+some of the original handlers were kept for now (I had a good reason): 
 - `CameraController2` keeps HandlerThread/Handler and a handler-backed Executor because `Camera2` requires both a Looper thread and an Executor - for callbacks/session configuration.
 - A few Handler/`postDelayed`/`Thread.sleep` references remain only inside commented-out debug test blocks.
 - `notificationManager.notify(...)` in `MainActivity` is an Android notification call, unrelated to `Object.notify`.
